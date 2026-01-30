@@ -29,7 +29,6 @@ build:
   - '*.xcworkspace/**/*'
   - 'Config/**/*'
   - 'scripts/**/*'
-  - '.github/workflows/**/*'
 
 # Dependencies
 dependencies:
