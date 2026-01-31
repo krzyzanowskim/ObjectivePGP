@@ -7,15 +7,22 @@
  * https://www.openssl.org/source/license.html
  */
 
+<<<<<<< HEAD:vendor/libs/iphoneos/include/openssl/opensslv.h
 #ifndef HEADER_OPENSSLV_H
 # define HEADER_OPENSSLV_H
 
+=======
+>>>>>>> origin/ObjectivePGP2:Pods/OpenSSL-Universal/include-ios/openssl/opensslv.h
 #ifdef  __cplusplus
 extern "C" {
 #endif
 
+<<<<<<< HEAD:vendor/libs/iphoneos/include/openssl/opensslv.h
 /*-
  * Numeric release version identifier:
+=======
+/* Numeric release version identifier:
+>>>>>>> origin/ObjectivePGP2:Pods/OpenSSL-Universal/include-ios/openssl/opensslv.h
  * MNNFFPPS: major minor fix patch status
  * The status nibble has one of the values 0 for development, 1 to e for betas
  * 1 to 14, and f for release.  The patch level is exactly that.
@@ -39,8 +46,18 @@ extern "C" {
  * (Prior to 0.9.5a beta1, a different scheme was used: MMNNFFRBB for
  *  major minor fix final patch/beta)
  */
+<<<<<<< HEAD:vendor/libs/iphoneos/include/openssl/opensslv.h
 # define OPENSSL_VERSION_NUMBER  0x1010108fL
 # define OPENSSL_VERSION_TEXT    "OpenSSL 1.1.1h  22 Sep 2020"
+=======
+#define OPENSSL_VERSION_NUMBER	0x100010bfL
+#ifdef OPENSSL_FIPS
+#define OPENSSL_VERSION_TEXT	"OpenSSL 1.0.1k-fips 8 Jan 2015"
+#else
+#define OPENSSL_VERSION_TEXT	"OpenSSL 1.0.1k 8 Jan 2015"
+#endif
+#define OPENSSL_VERSION_PTEXT	" part of " OPENSSL_VERSION_TEXT
+>>>>>>> origin/ObjectivePGP2:Pods/OpenSSL-Universal/include-ios/openssl/opensslv.h
 
 /*-
  * The macros below are to be used for shared library (.so, .dll, ...)
@@ -98,4 +115,8 @@ extern "C" {
 #ifdef  __cplusplus
 }
 #endif
+<<<<<<< HEAD:vendor/libs/iphoneos/include/openssl/opensslv.h
 #endif                          /* HEADER_OPENSSLV_H */
+=======
+#endif /* HEADER_OPENSSLV_H */
+>>>>>>> origin/ObjectivePGP2:Pods/OpenSSL-Universal/include-ios/openssl/opensslv.h
