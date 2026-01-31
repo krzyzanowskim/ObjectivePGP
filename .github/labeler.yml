@@ -1,0 +1,48 @@
+# Pull Request Labeler Configuration
+# Automatically labels PRs based on the files changed
+
+# Documentation changes
+documentation:
+  - '*.md'
+  - 'docs/**/*'
+  - 'README*'
+  - 'CHANGELOG*'
+  - 'LICENSE*'
+  - 'CONTRIBUTING*'
+
+# Source code changes
+source:
+  - 'ObjectivePGP/**/*.m'
+  - 'ObjectivePGP/**/*.h'
+  - 'ObjectivePGP/**/*.swift'
+
+# Test changes
+tests:
+  - 'Tests/**/*'
+  - '**/*Tests.*'
+  - '**/*Test.*'
+
+# Build & Configuration
+build:
+  - 'Makefile'
+  - '*.xcodeproj/**/*'
+  - '*.xcworkspace/**/*'
+  - 'Config/**/*'
+  - 'scripts/**/*'
+
+# Dependencies
+dependencies:
+  - 'Package.swift'
+  - '*.podspec'
+  - 'Podfile*'
+  - 'Cartfile*'
+
+# Framework/Distribution
+frameworks:
+  - 'Frameworks/**/*'
+  - '*.xcframework/**/*'
+
+# CI/CD
+ci:
+  - '.github/workflows/**/*'
+  - '.github/actions/**/*'
