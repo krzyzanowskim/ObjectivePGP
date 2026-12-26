@@ -32,11 +32,13 @@ Not sure what to choose? check [FAQ](https://github.com/krzyzanowskim/ObjectiveP
 
 ## Installation
 
+Current release (`1.1.0`) requires iOS 15.0+ and macOS 12.0+.
+
 ### Swift Package Manager
 
 ```
 dependencies: [
-    .package(url: "https://github.com/krzyzanowskim/ObjectivePGP.git", .upToNextMinor(from: "0.99.4"))
+    .package(url: "https://github.com/krzyzanowskim/ObjectivePGP.git", .upToNextMajor(from: "1.1.0"))
 ]
 ```
 
@@ -46,12 +48,17 @@ dependencies: [
 pod 'ObjectivePGP'
 ````
 
+If `1.1.0` is not yet available in CocoaPods trunk, point directly at the release tag:
+
+```
+pod 'ObjectivePGP', :git => 'https://github.com/krzyzanowskim/ObjectivePGP.git', :tag => '1.1.0'
+```
+
 ### Frameworks
 
 ObjectivePGP comes with the [Frameworks](./Frameworks) for the latest release, you can copy and embed in your project:
 
-- [ObjectivePGP.framework](Frameworks/)
-- [ObjectivePGP.xcframework](Frameworks/)
+- [ObjectivePGP.xcframework](Frameworks/ObjectivePGP.xcframework)
 
 ## Usage
 
@@ -81,31 +88,29 @@ Keyring is a storage (in memory or on disk) that keep all sorts of PGP keys.
 
 ```objective-c
 PGPKeyring *keyring = ObjectivePGP.defaultKeyring;
-PGPKeyring *keyring = [[PGPKeyring alloc] init];
 
 NSArray<PGPKey *> *allKeys = keyring.keys;
 [keyring importKeys:@[key]];
 [keyring deleteKeys:@[key]];
 
-[keyring importKey:@"979E4B03DFFE30C6" fromPath:@"/path/to/secring.gpg"];
+[keyring importKey:@"979E4B03DFFE30C6" fromPath:@"/path/to/secring.gpg" error:nil];
 PGPKey *key = [keyring findKeyWithIdentifier:@"979E4B03DFFE30C6"];
-NSArray<PGPKey *> keys = [pgp findKeysForUserID:@"Name <email@example.com>"];
+NSArray<PGPKey *> *keys = [keyring findKeysForUserID:@"Name <email@example.com>"];
 ```
 
 ```swift
 let keyring = ObjectivePGP.defaultKeyring
-let keyring = Keyring()
 
 let allKeys = keyring.keys
 keyring.import(keys: [key])
 keyring.delete(keys: [key])
 
-keyring.import(keyIdentifier:"979E4B03DFFE30C6", fromPath:"/path/to/secring.gpg")
+try keyring.import(keyIdentifier: "979E4B03DFFE30C6", fromPath: "/path/to/secring.gpg")
 if let key = keyring.findKey("979E4B03DFFE30C6") {
 	// key found in keyring
 }
 
-keyring.findKeys("Name <email@example.com>").forEach(key) {
+keyring.findKeys("Name <email@example.com>").forEach { key in
 	// process key
 }
 ```
@@ -114,7 +119,7 @@ keyring.findKeys("Name <email@example.com>").forEach(key) {
 
 ```objective-c
 // Write keyring to file
-[[keyring export:error] writeToURL:[NSURL fileURLWithString:@"keyring.gpg"]];
+[[keyring export:&error] writeToURL:[NSURL fileURLWithPath:@"keyring.gpg"] atomically:YES];
 
 // Public keys data
 NSData *publicKeys = [keyring exportKeysOfType:PGPKeyTypePublic error:nil];
@@ -125,7 +130,7 @@ NSData *publicKeys = [keyring exportKeysOfType:PGPKeyTypePublic error:nil];
 try keyring.export().write(to: URL(fileURLWithPath: "keyring.gpg"))
 
 // Public keys (Data)
-let publicKeys = keyring.exportKeys(of: .public)
+let publicKeys = try keyring.exportKeys(of: .public)
 ```
 
 ##### Sign & verify data (or file)
@@ -150,8 +155,22 @@ NSData *encrypted = [ObjectivePGP encrypt:fileContent addSignature:YES usingKeys
 ```
 
 ```swift
-let encrypted = try ObjectivePGP.encrypt(fileContent), addSignature: true, using: [key1, key2])
+let encrypted = try ObjectivePGP.encrypt(fileContent, addSignature: true, using: [key1, key2])
 let decrypted = try ObjectivePGP.decrypt(encrypted, andVerifySignature: true, using: [key1])
+```
+
+Decrypt and verify using separate keys, or get detailed signer information with `PGPVerification`:
+
+```objective-c
+PGPVerification *verification = nil;
+NSData *plaintext = [ObjectivePGP decrypt:encrypted verify:&verification usingDecryptionKeys:decryptionKeys verificationKeys:verificationKeys passphraseForKey:nil decryptionError:nil];
+// verification.keyID, verification.verificationCode, verification.verificationError
+```
+
+```swift
+var verification: PGPVerification?
+let plaintext = try ObjectivePGP.decrypt(encrypted, verify: &verification, usingDecryptionKeys: decryptionKeys, verificationKeys: verificationKeys, passphraseForKey: nil)
+// verification?.keyID, verification?.verificationCode, verification?.verificationError
 ```
 
 ##### Generate new key pair
@@ -186,7 +205,7 @@ Comment: For more info see https://www.objectivepgp.org
 Class `PGPArmor` can be used to convert binary format to ASCII format
 
 ```objective-c
-NSString *armoredKey = [PGPArmor armoredData:encrypted as:PGPArmorPublicKey];
+NSString *armoredKey = [PGPArmor armored:encrypted as:PGPArmorPublicKey];
 ```
 
 ```swift
@@ -199,8 +218,8 @@ When convert manually, it is important to use right `PGPArmorType` value that de
 | ---------- | --------------------- |-------- |
 | Encrypted  | `PGPArmorMessage` | `Armor.armored(ObjectivePGP.encrypt(...), as: .message)` |
 | Decrypted  | `PGPArmorMessage` | `Armor.armored(ObjectivePGP.decrypt(...), as: .message)` |
-| Public key | `PGPArmorTypePublic`  | `Armor.armored(key.export(), as: .publicKey)` |
-| Secret key | `PGPArmorTypeSecret`  | `Armor.armored(key.export(), as: .secretKey)` |
+| Public key | `PGPArmorPublicKey` | `Armor.armored(try key.export(keyType: .public), as: .publicKey)` |
+| Secret key | `PGPArmorSecretKey` | `Armor.armored(try key.export(keyType: .secret), as: .secretKey)` |
 
 For any result of encryption the type is `PGPArmorMessage`
 
