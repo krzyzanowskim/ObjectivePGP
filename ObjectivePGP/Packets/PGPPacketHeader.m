@@ -29,7 +29,7 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (void)getLengthFromNewFormatOctets:(NSData *)lengthOctetsData bodyLength:(NSUInteger *)bodyLength bytesCount:(UInt8 *)bytesCount isPartial:(nullable BOOL *)isPartial {
-    if (lengthOctetsData.length < 1) {
+    if (lengthOctetsData.length == 0) {
         *bodyLength = 0;
         *bytesCount = 0;
         return;

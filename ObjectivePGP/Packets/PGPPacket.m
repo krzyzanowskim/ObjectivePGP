@@ -83,7 +83,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSData *)readPacketBody:(NSData *)data headerLength:(UInt32 *)headerLength consumedBytes:(nullable NSUInteger *)consumedBytes packetTag:(nullable PGPPacketTag *)tag indeterminateLength:(nullable BOOL *)indeterminateLength {
     NSParameterAssert(headerLength);
 
-    if (data.length < 1) {
+    if (data.length == 0) {
         if (consumedBytes) {
             *consumedBytes = 0;
         }

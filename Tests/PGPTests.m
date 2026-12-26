@@ -593,6 +593,7 @@
     NSUInteger consumedBytes = 0;
     NSData *body = [PGPPacket readPacketBody:validData headerLength:&headerLength consumedBytes:&consumedBytes packetTag:nil indeterminateLength:nil];
     XCTAssertEqualObjects(body, [@"hello" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqual(headerLength, 2);
     XCTAssertEqual(consumedBytes, sizeof(validPartial));
 }
 
