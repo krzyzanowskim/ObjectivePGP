@@ -325,11 +325,18 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - Verify
 
 - (BOOL)verifyData:(NSData *)inputData publicKey:(PGPKey *)publicKey error:(NSError * __autoreleasing _Nullable *)error {
-    return [self verifyData:inputData publicKey:publicKey signingKeyPacket:(PGPPublicKeyPacket *)[publicKey.publicKey signingKeyPacketWithKeyID:self.issuerKeyID] userID:nil error:error];
+    return [self verifyData:inputData publicKey:publicKey userID:nil error:error];
 }
 
 - (BOOL)verifyData:(NSData *)inputData publicKey:(PGPKey *)publicKey userID:(nullable NSString *)userID error:(NSError * __autoreleasing _Nullable *)error {
-    return [self verifyData:inputData publicKey:publicKey signingKeyPacket:(PGPPublicKeyPacket *)[publicKey.publicKey signingKeyPacketWithKeyID:self.issuerKeyID] userID:userID error:error];
+    let signingKeyPacket = (PGPPublicKeyPacket *)[publicKey.publicKey signingKeyPacketWithKeyID:self.issuerKeyID];
+    if (!signingKeyPacket) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPublicKeyMissingSigningPacketForSignatureIssuer userInfo:@{ NSLocalizedDescriptionKey: @"Public key is missing signing packet for signature issuer." }];
+        }
+        return NO;
+    }
+    return [self verifyData:inputData publicKey:publicKey signingKeyPacket:signingKeyPacket userID:userID error:error];
 }
 
 // Opposite to sign, with readed data (not produced)
@@ -367,12 +374,13 @@ NS_ASSUME_NONNULL_BEGIN
     let toHashData = [NSMutableData dataWithData:toSignData];
     [toHashData appendData:signedPartData];
     [toHashData appendData:trailerData];
+    let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
 
     // TODO: Investigate how to handle V3 scenario here
     // check signed hash value, should match
     if (self.version == 0x04) {
         // Calculate hash value
-        let calculatedHashValueData = [[toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm] subdataWithRange:(NSRange){0, 2}];
+        let calculatedHashValueData = [hashedData subdataWithRange:(NSRange){0, 2}];
 
         if (!PGPEqualObjects(self.signedHashValueData, calculatedHashValueData)) {
             if (error) {
@@ -405,10 +413,14 @@ NS_ASSUME_NONNULL_BEGIN
             }
         } break;
         case PGPPublicKeyAlgorithmDSA:{
-            return [PGPDSA verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket];
+            return [PGPDSA verify:hashedData signature:self withPublicKeyPacket:signingKeyPacket error:error];
         } break;
         case PGPPublicKeyAlgorithmEdDSA: {
-            return [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
+            let isValid = [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
+            if (!isValid && error && !*error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EdDSA signature" }];
+            }
+            return isValid;
         } break;
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamal:
@@ -427,6 +439,9 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmPrivate10:
         case PGPPublicKeyAlgorithmPrivate11:
             PGPLogWarning(@"Algorithm %@ is not supported.", @(signingKeyPacket.publicKeyAlgorithm));
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature algorithm is not supported." }];
+            }
             return NO;
         break;
     }
@@ -459,12 +474,13 @@ NS_ASSUME_NONNULL_BEGIN
     let toHashData = [NSMutableData dataWithData:toSignData];
     [toHashData appendData:signedPartData];
     [toHashData appendData:trailerData];
+    let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
     
     // TODO: Investigate how to handle V3 scenario here
     // check signed hash value, should match
     if (self.version == 0x04) {
         // Calculate hash value
-        let calculatedHashValueData = [[toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm] subdataWithRange:(NSRange){0, 2}];
+        let calculatedHashValueData = [hashedData subdataWithRange:(NSRange){0, 2}];
         
         if (!PGPEqualObjects(self.signedHashValueData, calculatedHashValueData)) {
             if (error) {
@@ -498,11 +514,16 @@ NS_ASSUME_NONNULL_BEGIN
             }
         } break;
         case PGPPublicKeyAlgorithmDSA:{
-            return [PGPDSA verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket];
+            return [PGPDSA verify:hashedData signature:self withPublicKeyPacket:signingKeyPacket error:error];
         } break;
         case PGPPublicKeyAlgorithmECDSA:
-        case PGPPublicKeyAlgorithmEdDSA:
-            return [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
+        case PGPPublicKeyAlgorithmEdDSA: {
+            let isValid = [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
+            if (!isValid && error && !*error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EC signature" }];
+            }
+            return isValid;
+        }
         case PGPPublicKeyAlgorithmElgamal:
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamalEncryptorSign:
@@ -519,6 +540,9 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmPrivate10:
         case PGPPublicKeyAlgorithmPrivate11:
             PGPLogWarning(@"Algorithm %@ is not supported.", @(signingKeyPacket.publicKeyAlgorithm));
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature algorithm is not supported." }];
+            }
             return NO;
             break;
     }
@@ -627,7 +651,8 @@ NS_ASSUME_NONNULL_BEGIN
             self.signatureMPIs = @[[[PGPMPI alloc] initWithData:encryptedEmData identifier:PGPMPIdentifierM]];
         } break;
         case PGPPublicKeyAlgorithmDSA: {
-            let mpis = [PGPDSA sign:toHashData key:key];
+            let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
+            let mpis = [PGPDSA sign:hashedData key:key];
             if (mpis.count == 0) {
                 if (error) {
                     *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Sign Encryption failed" }];

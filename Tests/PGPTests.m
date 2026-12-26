@@ -15,6 +15,11 @@
 #import <ObjectivePGP/PGPPartialKey+Private.h>
 #import <ObjectivePGP/PGPSignaturePacket.h>
 #import "PGPTestUtils.h"
+#import "PGPPublicKeyPacket.h"
+#import "PGPLiteralPacket.h"
+#import "PGPSignaturePacket+Private.h"
+#import "PGPSignatureSubpacket.h"
+#import "PGPDSA.h"
 #import <XCTest/XCTest.h>
 
 // sec   2048R/AEEF64C8 2014-05-03
@@ -27,6 +32,19 @@
 // sub   2048R/7D4FCA45 2014-05-03
 
 // pass ObjectivePGP
+
+@interface ObjectivePGP (VerificationTests)
++ (NSArray<PGPPacket *> *)readPacketsFromData:(NSData *)data;
+@end
+
+static PGPKeyID *FirstIssuerKeyID(NSData *data) {
+    for (PGPPacket *packet in [ObjectivePGP readPacketsFromData:data]) {
+        if (packet.tag == PGPSignaturePacketTag) {
+            return ((PGPSignaturePacket *)packet).issuerKeyID;
+        }
+    }
+    return nil;
+}
 
 @interface ObjectivePGPTests : XCTestCase
 
@@ -929,6 +947,246 @@ Hy2rxOlSAfBZaJr9A7XSPlU=\n\
     XCTAssertNotNil(decrypted);
     XCTAssertEqual(verificationStatus, 0);
     XCTAssertEqualObjects(@"Hi Marcin, this a signed message", [[NSString alloc] initWithData:decrypted encoding:NSUTF8StringEncoding]);
+}
+
+
+- (void)testEdDSATamperedSignatureFailsVerification {
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"ecc-curve25519-sec1.asc"];
+    XCTAssertEqual(keys.count, 1);
+    NSData *payload = [@"hello world" dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *signError = nil;
+    NSData *signedData = [ObjectivePGP sign:payload detached:NO usingKeys:keys passphraseForKey:nil error:&signError];
+    XCTAssertNotNil(signedData);
+    XCTAssertNil(signError);
+
+    NSError *verifyError = nil;
+    XCTAssertTrue([ObjectivePGP verify:signedData withSignature:nil usingKeys:keys passphraseForKey:nil error:&verifyError]);
+    XCTAssertNil(verifyError);
+
+    NSMutableData *tampered = [signedData mutableCopy];
+    uint8_t *bytes = tampered.mutableBytes;
+    bytes[tampered.length - 1] ^= 0x01;
+
+    verifyError = nil;
+    XCTAssertFalse([ObjectivePGP verify:tampered withSignature:nil usingKeys:keys passphraseForKey:nil error:&verifyError]);
+    XCTAssertNotNil(verifyError);
+    XCTAssertNotEqual(verifyError.code, PGPErrorNone);
+
+    PGPVerification *verification = [PGPVerification new];
+    NSError *decryptError = nil;
+    NSData *decrypted = [ObjectivePGP decrypt:tampered verify:&verification usingDecryptionKeys:keys verificationKeys:keys passphraseForKey:nil decryptionError:&decryptError];
+    XCTAssertNotNil(decrypted);
+    XCTAssertNil(decryptError);
+    XCTAssertNotNil(verification);
+    XCTAssertNotEqual(verification.verificationCode, PGPErrorNone);
+    XCTAssertNotNil(verification.verificationError);
+    XCTAssertEqual(verification.verificationCode, (PGPErrorCode)verification.verificationError.code);
+    XCTAssertNil(verification.keyID);
+
+    verification = nil;
+    decrypted = [ObjectivePGP decrypt:signedData verify:&verification usingDecryptionKeys:keys verificationKeys:keys passphraseForKey:nil decryptionError:&decryptError];
+    XCTAssertEqualObjects(decrypted, payload);
+    XCTAssertNotNil(verification);
+    XCTAssertEqual(verification.verificationCode, PGPErrorNone);
+    XCTAssertNil(verification.verificationError);
+    XCTAssertEqualObjects(verification.keyID.longIdentifier, FirstIssuerKeyID(signedData).longIdentifier);
+}
+
+- (void)testSignatureWithoutIssuerKeyIDDoesNotVerifyAndDoesNotCrashRecipients {
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"ecc-curve25519-sec1.asc"];
+    NSData *payload = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *signedData = [ObjectivePGP sign:payload detached:NO usingKeys:keys passphraseForKey:nil error:nil];
+    XCTAssertNotNil(signedData);
+
+    NSMutableData *rebuilt = [NSMutableData data];
+    for (PGPPacket *packet in [ObjectivePGP readPacketsFromData:signedData]) {
+        if (packet.tag == PGPSignaturePacketTag) {
+            PGPSignaturePacket *signature = (PGPSignaturePacket *)packet;
+            NSPredicate *notIssuer = [NSPredicate predicateWithFormat:@"type != %d", PGPSignatureSubpacketTypeIssuerKeyID];
+            signature.hashedSubpackets = [signature.hashedSubpackets filteredArrayUsingPredicate:notIssuer];
+            signature.unhashedSubpackets = [signature.unhashedSubpackets filteredArrayUsingPredicate:notIssuer];
+        }
+        [rebuilt appendData:[packet export:nil]];
+    }
+
+    NSError *error = nil;
+    XCTAssertFalse([ObjectivePGP verify:rebuilt withSignature:nil usingKeys:keys passphraseForKey:nil error:&error]);
+    XCTAssertNotNil(error);
+    XCTAssertNotEqual(error.code, PGPErrorNone);
+    XCTAssertNil([ObjectivePGP recipientsKeyIDForMessage:rebuilt error:nil]);
+}
+
+- (void)testMissingVerificationKeyReturnsDedicatedError {
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"ecc-curve25519-sec1.asc"];
+    NSData *signedData = [ObjectivePGP sign:[@"data" dataUsingEncoding:NSUTF8StringEncoding] detached:NO usingKeys:keys passphraseForKey:nil error:nil];
+    XCTAssertNotNil(signedData);
+
+    NSError *error = nil;
+    XCTAssertFalse([ObjectivePGP verify:signedData withSignature:nil usingKeys:@[] passphraseForKey:nil error:&error]);
+    XCTAssertEqual(error.code, PGPErrorSignatureVerificationMissingKey);
+    PGPKeyID *missingKeyID = error.userInfo[PGPMissingPublicKeyIdUserInfoKey];
+    XCTAssertEqualObjects(missingKeyID.longIdentifier, keys.firstObject.keyID.longIdentifier);
+
+    PGPVerification *verification = nil;
+    NSError *decryptionError = nil;
+    NSData *decrypted = [ObjectivePGP decrypt:signedData verify:&verification usingDecryptionKeys:@[] verificationKeys:@[] passphraseForKey:nil decryptionError:&decryptionError];
+    XCTAssertNotNil(decrypted);
+    XCTAssertNil(decryptionError);
+    XCTAssertEqual(verification.verificationCode, PGPErrorSignatureVerificationMissingKey);
+    XCTAssertEqual(verification.verificationError.code, PGPErrorSignatureVerificationMissingKey);
+
+    int legacyVerified = -1;
+    NSError *legacyVerifyError = nil;
+    [ObjectivePGP decrypt:signedData verified:&legacyVerified usingKeys:@[] passphraseForKey:nil decryptionError:nil verificationError:&legacyVerifyError];
+    XCTAssertNotEqual(legacyVerified, 0);
+}
+
+- (void)testVerifiedOutParameterReportsVerificationCode {
+    PGPLiteralPacket *literal = [PGPLiteralPacket literalPacket:PGPLiteralPacketBinary withData:[@"unsigned" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSData *unsignedMessage = [literal export:nil];
+    XCTAssertNotNil(unsignedMessage);
+
+    PGPErrorCode newVerified = PGPErrorNone;
+    NSError *verificationError = nil;
+    NSData *decrypted = [ObjectivePGP decrypt:unsignedMessage verified:&newVerified usingDecryptionKeys:@[] verificationKeys:@[] passphraseForKey:nil decryptionError:nil verificationError:&verificationError];
+    XCTAssertNotNil(decrypted);
+    XCTAssertEqual(newVerified, PGPErrorNotSigned);
+    XCTAssertEqual(verificationError.code, PGPErrorNotSigned);
+
+    int oldVerified = 0;
+    [ObjectivePGP decrypt:unsignedMessage verified:&oldVerified usingKeys:@[] passphraseForKey:nil decryptionError:nil verificationError:nil];
+    XCTAssertEqual(oldVerified, (int)PGPErrorNotSigned);
+
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"ecc-curve25519-sec1.asc"];
+    NSData *signedData = [ObjectivePGP sign:[@"signed" dataUsingEncoding:NSUTF8StringEncoding] detached:NO usingKeys:keys passphraseForKey:nil error:nil];
+    verificationError = nil;
+    PGPErrorCode verifiedSuccess = PGPErrorGeneral;
+    decrypted = [ObjectivePGP decrypt:signedData verified:&verifiedSuccess certifyWithRootKey:NO usingDecryptionKeys:keys verificationKeys:keys passphraseForKey:nil decryptionError:nil verificationError:&verificationError];
+    XCTAssertNotNil(decrypted);
+    XCTAssertEqual(verifiedSuccess, PGPErrorNone);
+    XCTAssertNil(verificationError);
+
+    int legacyInt = -1;
+    decrypted = [ObjectivePGP decrypt:signedData verified:&legacyInt certifyWithRootKey:NO usingKeys:keys passphraseForKey:nil decryptionError:nil verificationError:nil];
+    XCTAssertNotNil(decrypted);
+    XCTAssertEqual(legacyInt, 0);
+
+    PGPErrorCode failureVerified = PGPErrorNone;
+    uint8_t badBytes[] = {0xCB, 0xC8};
+    NSData *badData = [NSData dataWithBytes:badBytes length:sizeof(badBytes)];
+    decrypted = [ObjectivePGP decrypt:badData verified:&failureVerified certifyWithRootKey:NO usingDecryptionKeys:@[] verificationKeys:@[] passphraseForKey:nil decryptionError:nil verificationError:nil];
+    XCTAssertNil(decrypted);
+    XCTAssertNotEqual(failureVerified, PGPErrorNone);
+
+    PGPVerification *preset = [PGPVerification new];
+    PGPVerification *outVerification = preset;
+    uint8_t garbageBytes[] = {0xCB, 0xE0, 0x41, 0xE0};
+    NSData *garbage = [NSData dataWithBytes:garbageBytes length:sizeof(garbageBytes)];
+    decrypted = [ObjectivePGP decrypt:garbage verify:&outVerification usingDecryptionKeys:@[] verificationKeys:@[] passphraseForKey:nil decryptionError:nil];
+    XCTAssertNil(decrypted);
+    XCTAssertNil(outVerification);
+}
+
+- (void)testDecryptWithSeparateDecryptionAndVerificationKeys {
+    PGPKeyGenerator *signerGenerator = [[PGPKeyGenerator alloc] initWithAlgorithm:PGPPublicKeyAlgorithmEdDSA keyBitsLength:0 cipherAlgorithm:PGPSymmetricAES256 hashAlgorithm:PGPHashSHA512];
+    PGPKey *signer = [signerGenerator generateFor:@"Signer <signer@example.com>" passphrase:@"sign-pass"];
+    PGPKeyGenerator *recipientGenerator = [[PGPKeyGenerator alloc] initWithAlgorithm:PGPPublicKeyAlgorithmEdDSA keyBitsLength:0 cipherAlgorithm:PGPSymmetricAES256 hashAlgorithm:PGPHashSHA512];
+    PGPKey *recipient = [recipientGenerator generateFor:@"Recipient <recipient@example.com>" passphrase:@"decrypt-pass"];
+    XCTAssertNotNil(signer);
+    XCTAssertNotNil(recipient);
+
+    PGPKey *signerPublicOnly = [ObjectivePGP readKeysFromData:[signer export:PGPKeyTypePublic error:nil] error:nil].firstObject;
+    PGPKey *recipientPublicOnly = [ObjectivePGP readKeysFromData:[recipient export:PGPKeyTypePublic error:nil] error:nil].firstObject;
+    XCTAssertNil(recipientPublicOnly.secretKey);
+
+    NSData *plaintext = [@"separate keys payload" dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *error = nil;
+    NSData *encrypted = [ObjectivePGP encrypt:plaintext addSignature:YES usingKeys:@[signer, recipientPublicOnly] passphraseForKey:^NSString *(PGPKey *key) { return @"sign-pass"; } error:&error];
+    XCTAssertNotNil(encrypted);
+    XCTAssertNil(error);
+
+    PGPVerification *verification = nil;
+    NSError *decryptionError = nil;
+    NSData *decrypted = [ObjectivePGP decrypt:encrypted verify:&verification usingDecryptionKeys:@[recipient] verificationKeys:@[signerPublicOnly] passphraseForKey:^NSString *(PGPKey *key) { return @"decrypt-pass"; } decryptionError:&decryptionError];
+    XCTAssertEqualObjects(decrypted, plaintext);
+    XCTAssertNil(decryptionError);
+    XCTAssertEqual(verification.verificationCode, PGPErrorNone);
+    XCTAssertNotNil(verification.keyID);
+
+    decryptionError = nil;
+    decrypted = [ObjectivePGP decrypt:encrypted verify:&verification usingDecryptionKeys:@[recipientPublicOnly] verificationKeys:@[signerPublicOnly] passphraseForKey:nil decryptionError:&decryptionError];
+    XCTAssertNil(decrypted);
+    XCTAssertNotNil(decryptionError);
+    XCTAssertNil(verification);
+
+    decrypted = [ObjectivePGP decrypt:encrypted usingKeys:@[recipient] andVerifyUsingKeys:@[signerPublicOnly] passphraseForKey:^NSString *(PGPKey *key) { return @"decrypt-pass"; } error:&error];
+    XCTAssertEqualObjects(decrypted, plaintext);
+    XCTAssertNil(error);
+}
+
+- (void)testDSASignVerifyRoundTripAndMissingSigningPacket {
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"issue106/keys.asc"];
+    XCTAssertEqual(keys.count, 1);
+    PGPKey *key = keys.firstObject;
+    PGPPublicKeyPacket *keyPacket = (PGPPublicKeyPacket *)key.publicKey.primaryKeyPacket;
+    XCTAssertEqual(keyPacket.publicKeyAlgorithm, PGPPublicKeyAlgorithmDSA);
+    XCTAssertNotNil(key.publicKey.creationDate);
+    XCTAssertEqualObjects(key.publicKey.creationDate, keyPacket.createDate);
+
+    NSData *payload = [@"DSA payload" dataUsingEncoding:NSUTF8StringEncoding];
+    NSError *error = nil;
+    NSData *signedData = [ObjectivePGP sign:payload detached:NO usingKeys:keys passphraseForKey:nil error:&error];
+    XCTAssertNotNil(signedData);
+    XCTAssertNil(error);
+    XCTAssertTrue([ObjectivePGP verify:signedData withSignature:nil usingKeys:keys passphraseForKey:nil error:&error]);
+    XCTAssertNil(error);
+
+    NSMutableData *tampered = [signedData mutableCopy];
+    ((uint8_t *)tampered.mutableBytes)[tampered.length - 1] ^= 0x01;
+    error = nil;
+    XCTAssertFalse([ObjectivePGP verify:tampered withSignature:nil usingKeys:keys passphraseForKey:nil error:&error]);
+    XCTAssertNotNil(error);
+
+    NSArray<PGPPacket *> *packets = [ObjectivePGP readPacketsFromData:signedData];
+    PGPSignaturePacket *signature = nil;
+    for (PGPPacket *packet in packets) {
+        if (packet.tag == PGPSignaturePacketTag) {
+            signature = (PGPSignaturePacket *)packet;
+        }
+    }
+    XCTAssertNotNil(signature);
+    PGPKeyGenerator *otherGenerator = [[PGPKeyGenerator alloc] initWithAlgorithm:PGPPublicKeyAlgorithmEdDSA keyBitsLength:0 cipherAlgorithm:PGPSymmetricAES256 hashAlgorithm:PGPHashSHA512];
+    PGPKey *otherKey = [otherGenerator generateFor:@"Other <other@example.com>" passphrase:nil];
+    signature.hashedSubpackets = @[];
+    signature.unhashedSubpackets = @[ [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerKeyID andValue:otherKey.keyID] ];
+    error = nil;
+    XCTAssertFalse([signature verifyData:payload publicKey:key error:&error]);
+    XCTAssertEqual(error.code, PGPErrorPublicKeyMissingSigningPacketForSignatureIssuer);
+}
+
+
+- (void)testDSAMissingSignatureMPIReturnsVerificationFailure {
+    PGPSignaturePacket *signature = [PGPSignaturePacket signaturePacket:PGPSignatureBinaryDocument hashAlgorithm:PGPHashSHA256];
+    NSArray<PGPKey *> *dsaKeys = [PGPTestUtils readKeysFromPath:@"issue106/keys.asc"];
+    XCTAssertEqual(dsaKeys.count, 1);
+    PGPPublicKeyPacket *keyPacket = (PGPPublicKeyPacket *)dsaKeys.firstObject.publicKey.primaryKeyPacket;
+    NSError *error = nil;
+    XCTAssertFalse([PGPDSA verify:[@"hash" dataUsingEncoding:NSUTF8StringEncoding] signature:signature withPublicKeyPacket:keyPacket error:&error]);
+    XCTAssertNotNil(error);
+    XCTAssertEqual(error.code, PGPErrorSignatureVerificationFailure);
+}
+
+- (void)testDetachedVerifyMissingPublicKeyReturnsDedicatedError {
+    NSArray<PGPKey *> *keys = [PGPTestUtils readKeysFromPath:@"ecc-curve25519-sec1.asc"];
+    NSData *payload = [@"detached payload" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *signature = [ObjectivePGP sign:payload detached:YES usingKeys:keys passphraseForKey:nil error:nil];
+    XCTAssertNotNil(signature);
+
+    NSError *error = nil;
+    XCTAssertFalse([ObjectivePGP verify:payload withSignature:signature usingKeys:@[] passphraseForKey:nil error:&error]);
+    XCTAssertEqual(error.code, PGPErrorSignatureVerificationMissingKey);
+    PGPKeyID *missingKeyID = error.userInfo[PGPMissingPublicKeyIdUserInfoKey];
+    XCTAssertEqualObjects(missingKeyID.longIdentifier, keys.firstObject.keyID.longIdentifier);
 }
 
 @end

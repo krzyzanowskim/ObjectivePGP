@@ -15,7 +15,81 @@
 #import "PGPFoundation.h"
 #import "PGPMacros+Private.h"
 
+#include <string.h>
+
 NS_ASSUME_NONNULL_BEGIN
+
+static NSUInteger PGPFindBytes(NSData *data, const void *needle, NSUInteger needleLength, NSUInteger start) {
+    if (needleLength == 0 || start >= data.length || data.length - start < needleLength) {
+        return NSNotFound;
+    }
+    const uint8_t *base = (const uint8_t *)data.bytes;
+    void *found = memmem(base + start, data.length - start, needle, needleLength);
+    return found ? (NSUInteger)((uint8_t *)found - base) : NSNotFound;
+}
+
+static BOOL PGPNextLine(NSData *data, NSUInteger *position, NSRange *lineRange) {
+    NSUInteger loc = *position;
+    if (loc >= data.length) {
+        return NO;
+    }
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger end = loc;
+    while (end < data.length && bytes[end] != '\r' && bytes[end] != '\n') {
+        end++;
+    }
+    NSUInteger next = end;
+    if (next < data.length && bytes[next] == '\r') {
+        next++;
+    }
+    if (next < data.length && bytes[next] == '\n') {
+        next++;
+    }
+    *lineRange = NSMakeRange(loc, end - loc);
+    *position = next;
+    return YES;
+}
+
+static BOOL PGPIsBlankLine(NSData *data, NSRange lineRange) {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    for (NSUInteger i = 0; i < lineRange.length; i++) {
+        uint8_t b = bytes[lineRange.location + i];
+        if (b != ' ' && b != '\t') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL PGPIsValidArmorKind(NSString *kind) {
+    if (!kind) {
+        return NO;
+    }
+    if (PGPEqualObjects(kind, @"PGP MESSAGE") ||
+        PGPEqualObjects(kind, @"PGP PUBLIC KEY BLOCK") ||
+        PGPEqualObjects(kind, @"PGP PRIVATE KEY BLOCK") ||
+        PGPEqualObjects(kind, @"PGP SECRET KEY BLOCK") ||
+        PGPEqualObjects(kind, @"PGP SIGNATURE")) {
+        return YES;
+    }
+
+    NSString *prefix = @"PGP MESSAGE, PART ";
+    if (![kind hasPrefix:prefix]) {
+        return NO;
+    }
+    NSString *numbers = [kind substringFromIndex:prefix.length];
+    NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+    NSArray<NSString *> *parts = [numbers componentsSeparatedByString:@"/"];
+    if (parts.count < 1 || parts.count > 2) {
+        return NO;
+    }
+    for (NSString *part in parts) {
+        if (part.length == 0 || [part rangeOfCharacterFromSet:nonDigits].location != NSNotFound) {
+            return NO;
+        }
+    }
+    return YES;
+}
 
 @implementation PGPArmor
 
@@ -226,54 +300,195 @@ NS_ASSUME_NONNULL_BEGIN
     return binaryData;
 }
 
-+ (nullable NSArray<NSData *> *)convertArmoredMessage2BinaryBlocksWhenNecessary:(NSData *)binOrArmorData error:(NSError * __autoreleasing _Nullable *)error {
-    let binRingData = binOrArmorData;
-    // detect if armored, check for string -----BEGIN PGP
-    if ([PGPArmor isArmoredData:binRingData]) {
-        var armoredString = [[NSMutableString alloc] initWithData:binRingData encoding:NSUTF8StringEncoding];
-        [armoredString replaceOccurrencesOfString:@"\r\n" withString:@"\n" options:0 range:NSMakeRange(0, armoredString.length)];
-        [armoredString replaceOccurrencesOfString:@"\n" withString:@"\r\n" options:0 range:NSMakeRange(0, armoredString.length)];
-
-        let extractedBlocks = [[NSMutableArray<NSString *> alloc] init];
-        let regex = [[NSRegularExpression alloc] initWithPattern:@"-----(BEGIN|END) (PGP)[A-Z ]*-----" options:NSRegularExpressionDotMatchesLineSeparators error:nil];
-        __block NSInteger offset = 0;
-        [regex enumerateMatchesInString:armoredString options:NSMatchingReportCompletion range:NSMakeRange(0, armoredString.length) usingBlock:^(NSTextCheckingResult *_Nullable result, __unused NSMatchingFlags flags, __unused BOOL *stop) {
-            @autoreleasepool {
-                let substring = [armoredString substringWithRange:result.range];
-                if ([substring containsString:@"END"]) {
-                    NSInteger endIndex = result.range.location + result.range.length;
-                    [extractedBlocks addObject:[armoredString substringWithRange:NSMakeRange(offset, endIndex - offset)]];
-                } else if ([substring containsString:@"BEGIN"]) {
-                    offset = result.range.location;
-                }
-            }
-        }];
-        
-        NSError *armorError = nil;
-        let extractedData = [[NSMutableArray<NSData *> alloc] init];
-        for (NSString *extractedString in extractedBlocks) {
-            @autoreleasepool {
-                NSError *internalArmorError = nil;
-                let armoredData = [PGPArmor readArmored:extractedString error:&internalArmorError];
-                if (!armoredData || internalArmorError) {
-                    if (error) {
-                        armorError = [internalArmorError copy];
-                    }
-                    break;
-                }
-                
-                [extractedData pgp_addObject:armoredData];
-            }
-        }
-        if (armorError) {
-            * error = armorError;
-            return nil;
-        }
-        return extractedData;
-    }
-    return @[binRingData];
++ (NSError *)invalidArmorError:(NSString *)description {
+    return [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: description }];
 }
 
++ (nullable NSData *)readArmoredData:(NSData *)data error:(NSError * __autoreleasing _Nullable *)error {
+    PGPAssertClass(data, NSData);
+    if (error) {
+        *error = nil;
+    }
+    return [self readArmoredData:data atOffset:0 nextOffset:nil error:error];
+}
+
++ (nullable NSData *)readArmoredData:(NSData *)data atOffset:(NSUInteger)offset nextOffset:(NSUInteger * _Nullable)nextOffset error:(NSError * __autoreleasing _Nullable *)error {
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger pos = offset;
+    NSRange lineRange;
+    if (!PGPNextLine(data, &pos, &lineRange)) {
+        if (error) {
+            *error = [self invalidArmorError:@"Malformed armor header"];
+        }
+        return nil;
+    }
+
+    NSString *headerLine = [[NSString alloc] initWithData:[data subdataWithRange:lineRange] encoding:NSASCIIStringEncoding];
+    NSString *kind = nil;
+    if (headerLine.length >= 16 && [headerLine hasPrefix:@"-----BEGIN "] && [headerLine hasSuffix:@"-----"]) {
+        kind = [headerLine substringWithRange:NSMakeRange(11, headerLine.length - 16)];
+    }
+    if (!PGPIsValidArmorKind(kind)) {
+        if (error) {
+            *error = [self invalidArmorError:@"Invalid header"];
+        }
+        return nil;
+    }
+
+    BOOL blankLine = NO;
+    while (PGPNextLine(data, &pos, &lineRange)) {
+        if (PGPIsBlankLine(data, lineRange)) {
+            blankLine = YES;
+            break;
+        }
+    }
+    if (!blankLine) {
+        if (error) {
+            *error = [self invalidArmorError:@"Malformed armor header"];
+        }
+        return nil;
+    }
+
+    NSData *footerData = [[NSString stringWithFormat:@"-----END %@-----", kind] dataUsingEncoding:NSASCIIStringEncoding];
+    NSUInteger footerLength = footerData.length;
+    NSUInteger bodyStart = pos;
+    NSUInteger bodyEnd = NSNotFound;
+    while (PGPNextLine(data, &pos, &lineRange)) {
+        if (lineRange.length == footerLength && memcmp(bytes + lineRange.location, footerData.bytes, footerLength) == 0) {
+            bodyEnd = lineRange.location;
+            break;
+        }
+        if (lineRange.length >= 11 && memcmp(bytes + lineRange.location, "-----BEGIN ", 11) == 0) {
+            break;
+        }
+    }
+    if (bodyEnd == NSNotFound) {
+        if (error) {
+            *error = [self invalidArmorError:@"Footer don't match to header"];
+        }
+        return nil;
+    }
+
+    NSUInteger contentEnd = bodyEnd;
+    while (contentEnd > bodyStart && (bytes[contentEnd - 1] == '\r' || bytes[contentEnd - 1] == '\n')) {
+        contentEnd--;
+    }
+    NSUInteger lastLineStart = contentEnd;
+    while (lastLineStart > bodyStart && bytes[lastLineStart - 1] != '\r' && bytes[lastLineStart - 1] != '\n') {
+        lastLineStart--;
+    }
+
+    NSData *checksum = nil;
+    NSUInteger base64End = contentEnd;
+    if (lastLineStart < contentEnd && bytes[lastLineStart] == '=') {
+        NSData *checksumStringData = [data subdataWithRange:NSMakeRange(lastLineStart + 1, contentEnd - lastLineStart - 1)];
+        checksum = [[NSData alloc] initWithBase64EncodedData:checksumStringData options:0];
+        if (checksum.length != 3) {
+            if (error) {
+                *error = [self invalidArmorError:@"Invalid checksum"];
+            }
+            return nil;
+        }
+        base64End = lastLineStart;
+        while (base64End > bodyStart && (bytes[base64End - 1] == '\r' || bytes[base64End - 1] == '\n')) {
+            base64End--;
+        }
+    }
+
+    NSUInteger bodyLength = base64End - bodyStart;
+    uint8_t *cleanBytes = (uint8_t *)malloc(bodyLength > 0 ? bodyLength : 1);
+    if (!cleanBytes) {
+        if (error) {
+            *error = [self invalidArmorError:@"Out of memory"];
+        }
+        return nil;
+    }
+    NSUInteger cleanLength = 0;
+    for (NSUInteger i = bodyStart; i < base64End; i++) {
+        if (bytes[i] != '\r' && bytes[i] != '\n') {
+            cleanBytes[cleanLength++] = bytes[i];
+        }
+    }
+    NSData *base64Data = [[NSData alloc] initWithBytesNoCopy:cleanBytes length:cleanLength freeWhenDone:YES];
+    NSData *binaryData = [[NSData alloc] initWithBase64EncodedData:base64Data options:0];
+    if (!binaryData) {
+        if (error) {
+            *error = [self invalidArmorError:@"Invalid base64 data"];
+        }
+        return nil;
+    }
+
+    if (checksum) {
+        UInt32 calculatedCRC24 = [binaryData pgp_CRC24];
+        calculatedCRC24 = CFSwapInt32HostToBig(calculatedCRC24) >> 8;
+        NSData *calculatedCRC24Data = [NSData dataWithBytes:&calculatedCRC24 length:3];
+        if (![calculatedCRC24Data isEqualToData:checksum]) {
+            if (error) {
+                *error = [self invalidArmorError:@"Checksum mismatch"];
+            }
+            return nil;
+        }
+    }
+
+    if (nextOffset) {
+        *nextOffset = pos;
+    }
+    return binaryData;
+}
+
++ (nullable NSArray<NSData *> *)convertArmoredMessage2BinaryBlocksWhenNecessary:(NSData *)binOrArmorData error:(NSError * __autoreleasing _Nullable *)error {
+    return [self convertArmoredData2BinaryBlocksWhenNecessary:binOrArmorData error:error];
+}
+
++ (nullable NSArray<NSData *> *)convertArmoredData2BinaryBlocksWhenNecessary:(NSData *)binOrArmorData error:(NSError * __autoreleasing _Nullable *)error {
+    PGPAssertClass(binOrArmorData, NSData);
+    if (error) {
+        *error = nil;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)binOrArmorData.bytes;
+    const char beginMarker[] = "-----BEGIN PGP";
+    const NSUInteger beginMarkerLength = sizeof(beginMarker) - 1;
+    const char cleartextHeaderLine[] = "-----BEGIN PGP SIGNED MESSAGE-----";
+    const NSUInteger cleartextHeaderLength = sizeof(cleartextHeaderLine) - 1;
+
+    NSUInteger cursor = 0;
+    NSMutableArray<NSData *> *extractedData = [NSMutableArray array];
+    NSRange lineRange;
+    while (YES) {
+        NSUInteger beginLoc = PGPFindBytes(binOrArmorData, beginMarker, beginMarkerLength, cursor);
+        if (beginLoc == NSNotFound) {
+            break;
+        }
+        if (beginLoc > 0 && bytes[beginLoc - 1] != '\n' && bytes[beginLoc - 1] != '\r') {
+            cursor = beginLoc + beginMarkerLength;
+            continue;
+        }
+
+        NSUInteger afterHeader = beginLoc;
+        if (!PGPNextLine(binOrArmorData, &afterHeader, &lineRange)) {
+            break;
+        }
+        if (lineRange.length == cleartextHeaderLength && memcmp(bytes + lineRange.location, cleartextHeaderLine, cleartextHeaderLength) == 0) {
+            cursor = afterHeader;
+            continue;
+        }
+
+        NSUInteger nextOffset = beginLoc;
+        NSError *armorError = nil;
+        NSData *binaryData = [self readArmoredData:binOrArmorData atOffset:beginLoc nextOffset:&nextOffset error:&armorError];
+        if (!binaryData) {
+            if (error) {
+                *error = armorError ?: [self invalidArmorError:@"Invalid armored data"];
+            }
+            return nil;
+        }
+        [extractedData addObject:binaryData];
+        cursor = nextOffset;
+    }
+
+    return extractedData.count > 0 ? extractedData : @[binOrArmorData];
+}
 @end
 
 NS_ASSUME_NONNULL_END

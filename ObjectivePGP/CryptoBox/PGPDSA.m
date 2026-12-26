@@ -33,49 +33,83 @@ NS_ASSUME_NONNULL_BEGIN
 
 @implementation PGPDSA
 
-+ (BOOL)verify:(NSData *)toVerify signature:(PGPSignaturePacket *)signaturePacket withPublicKeyPacket:(PGPPublicKeyPacket *)publicKeyPacket {
++ (BOOL)verify:(NSData *)hash signature:(PGPSignaturePacket *)signaturePacket withPublicKeyPacket:(PGPPublicKeyPacket *)publicKeyPacket {
+    return [self verify:hash signature:signaturePacket withPublicKeyPacket:publicKeyPacket error:nil];
+}
+
++ (BOOL)verify:(NSData *)hash signature:(PGPSignaturePacket *)signaturePacket withPublicKeyPacket:(PGPPublicKeyPacket *)publicKeyPacket error:(NSError * __autoreleasing _Nullable * _Nullable)error {
+    if (error) {
+        *error = nil;
+    }
+
     let sig = DSA_SIG_new();
     if (!sig) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationFailure userInfo:@{ NSLocalizedDescriptionKey: @"Could not initialize DSA signature" }];
+        }
         return NO;
     }
     pgp_defer { DSA_SIG_free(sig); };
-    
+
     let dsa = DSA_new();
     if (!dsa) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationFailure userInfo:@{ NSLocalizedDescriptionKey: @"Could not initialize DSA key" }];
+        }
         return NO;
     }
     pgp_defer { DSA_free(dsa); };
 
-    let p = BN_dup([[[publicKeyPacket publicMPI:PGPMPIdentifierP] bigNum] bignumRef]);
-    let q = BN_dup([[[publicKeyPacket publicMPI:PGPMPIdentifierQ] bigNum] bignumRef]);
-    let g = BN_dup([[[publicKeyPacket publicMPI:PGPMPIdentifierG] bigNum] bignumRef]);
-    let pub_key = BN_dup([[[publicKeyPacket publicMPI:PGPMPIdentifierY] bigNum] bignumRef]);
+    PGPMPI *rMPI = [signaturePacket signatureMPI:PGPMPIdentifierR];
+    PGPMPI *sMPI = [signaturePacket signatureMPI:PGPMPIdentifierS];
+    BIGNUM *r = rMPI ? BN_dup(rMPI.bigNum.bignumRef) : NULL;
+    BIGNUM *s = sMPI ? BN_dup(sMPI.bigNum.bignumRef) : NULL;
+    if (!r || !s) {
+        BN_free(r);
+        BN_free(s);
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationFailure userInfo:@{ NSLocalizedDescriptionKey: @"Missing DSA signature values" }];
+        }
+        return NO;
+    }
+    DSA_SIG_set0(sig, r, s);
 
+    PGPMPI *pMPI = [publicKeyPacket publicMPI:PGPMPIdentifierP];
+    PGPMPI *qMPI = [publicKeyPacket publicMPI:PGPMPIdentifierQ];
+    PGPMPI *gMPI = [publicKeyPacket publicMPI:PGPMPIdentifierG];
+    PGPMPI *yMPI = [publicKeyPacket publicMPI:PGPMPIdentifierY];
+    BIGNUM *p = pMPI ? BN_dup(pMPI.bigNum.bignumRef) : NULL;
+    BIGNUM *q = qMPI ? BN_dup(qMPI.bigNum.bignumRef) : NULL;
+    BIGNUM *g = gMPI ? BN_dup(gMPI.bigNum.bignumRef) : NULL;
+    BIGNUM *pub_key = yMPI ? BN_dup(yMPI.bigNum.bignumRef) : NULL;
+    if (!p || !q || !g || !pub_key) {
+        BN_free(p);
+        BN_free(q);
+        BN_free(g);
+        BN_free(pub_key);
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationFailure userInfo:@{ NSLocalizedDescriptionKey: @"Missing DSA public key values" }];
+        }
+        return NO;
+    }
     DSA_set0_pqg(dsa, p, q, g);
     DSA_set0_key(dsa, pub_key, NULL);
 
-    let r = BN_dup([[[signaturePacket signatureMPI:PGPMPIdentifierR] bigNum] bignumRef]);
-    let s = BN_dup([[[signaturePacket signatureMPI:PGPMPIdentifierS] bigNum] bignumRef]);
-
-    DSA_SIG_set0(sig, r, s);
-
-    if (!p || !q || !g || !pub_key || r || s) {
-        PGPLogError(@"Missing DSA values.");
-        return NO;
-    }
-
-    var hashLen = toVerify.length;
-    unsigned int qlen = 0;
-    if ((qlen = (unsigned int)BN_num_bytes(DSA_get0_q(dsa))) < hashLen) {
+    NSUInteger hashLen = hash.length;
+    NSUInteger qlen = (NSUInteger)BN_num_bytes(DSA_get0_q(dsa));
+    if (qlen < hashLen) {
         hashLen = qlen;
     }
 
-    let ret = DSA_do_verify(toVerify.bytes, (int)hashLen, sig, dsa);
+    let ret = DSA_do_verify(hash.bytes, (int)hashLen, sig, dsa);
     if (ret < 0) {
         #if PGP_LOG_LEVEL >= PGP_DEBUG_LEVEL
         char *err_str = ERR_error_string(ERR_get_error(), NULL);
         PGPLogDebug(@"%@", [NSString stringWithCString:err_str encoding:NSASCIIStringEncoding]);
         #endif
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationFailure userInfo:@{ NSLocalizedDescriptionKey: @"DSA verification error" }];
+        }
         return NO;
     }
 
@@ -83,6 +117,9 @@ NS_ASSUME_NONNULL_BEGIN
         return YES;
     }
 
+    if (error) {
+        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid DSA signature" }];
+    }
     return NO;
 }
 

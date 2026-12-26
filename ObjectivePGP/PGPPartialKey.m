@@ -66,6 +66,11 @@ NS_ASSUME_NONNULL_BEGIN
     return NO;
 }
 
+- (nullable NSDate *)creationDate {
+    let _Nullable keyPacket = PGPCast(self.primaryKeyPacket, PGPPublicKeyPacket);
+    return keyPacket.createDate;
+}
+
 // Key expiration date
 - (nullable NSDate *)expirationDate {
     let _Nullable primaryUserSelfCertificate = self.primaryUserSelfCertificate;

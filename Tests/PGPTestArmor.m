@@ -108,4 +108,154 @@
 //    XCTAssertNotNil(decodedData);
 //}
 
+
+- (void)testReadArmoredDataLargeAndLineEndings {
+    NSData *emptyPayload = [NSData data];
+    NSData *emptyArmored = [[PGPArmor armored:emptyPayload as:PGPArmorMessage] dataUsingEncoding:NSASCIIStringEncoding];
+    NSError *emptyError = nil;
+    XCTAssertEqualObjects([PGPArmor readArmoredData:emptyArmored error:&emptyError], emptyPayload);
+    XCTAssertNil(emptyError);
+
+    NSMutableData *payload = [NSMutableData dataWithLength:262144];
+    uint32_t state = 12345;
+    uint8_t *bytes = payload.mutableBytes;
+    for (NSUInteger i = 0; i < payload.length; i++) {
+        state = state * 1664525u + 1013904223u;
+        bytes[i] = (uint8_t)(state >> 24);
+    }
+
+    for (NSNumber *typeNum in @[@(PGPArmorMessage), @(PGPArmorPublicKey), @(PGPArmorSecretKey), @(PGPArmorSignature)]) {
+        NSString *armored = [PGPArmor armored:payload as:(PGPArmorType)typeNum.unsignedIntegerValue];
+        NSData *lfData = [armored dataUsingEncoding:NSASCIIStringEncoding];
+
+        NSError *stringError = nil;
+        NSData *expected = [PGPArmor readArmored:armored error:&stringError];
+        XCTAssertEqualObjects(expected, payload);
+
+        NSString *crlfString = [armored stringByReplacingOccurrencesOfString:@"\n" withString:@"\r\n"];
+        NSString *crString = [armored stringByReplacingOccurrencesOfString:@"\n" withString:@"\r"];
+        for (NSString *variant in @[armored, crlfString, crString]) {
+            NSData *variantData = [variant dataUsingEncoding:NSASCIIStringEncoding];
+            NSError *dataError = nil;
+            NSData *decoded = [PGPArmor readArmoredData:variantData error:&dataError];
+            XCTAssertEqualObjects(decoded, payload);
+            XCTAssertNil(dataError);
+        }
+
+        NSString *tamperedString = [armored stringByReplacingOccurrencesOfString:@"Charset: UTF-8" withString:@"Charset: UTF-9"];
+        NSData *tamperedData = [tamperedString dataUsingEncoding:NSASCIIStringEncoding];
+        NSData *unchanged = [PGPArmor readArmoredData:tamperedData error:nil];
+        XCTAssertEqualObjects(unchanged, payload);
+
+        NSUInteger bodyOffset = [lfData rangeOfData:[@"\n\n" dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0, lfData.length)].location + 2;
+        NSMutableData *badCRC = [lfData mutableCopy];
+        ((uint8_t *)badCRC.mutableBytes)[bodyOffset] = ((uint8_t *)badCRC.bytes)[bodyOffset] == 'A' ? 'B' : 'A';
+        NSError *crcError = nil;
+        XCTAssertNil([PGPArmor readArmoredData:badCRC error:&crcError]);
+        XCTAssertNotNil(crcError);
+    }
+
+    NSData *mpPayload = [@"mp" dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *multipart = [PGPArmor armored:mpPayload as:PGPArmorMultipartMessagePartXOfY part:2 of:3];
+    NSError *multipartError = nil;
+    XCTAssertEqualObjects([PGPArmor readArmoredData:[multipart dataUsingEncoding:NSASCIIStringEncoding] error:&multipartError], mpPayload);
+    NSString *partOnly = [PGPArmor armored:mpPayload as:PGPArmorMultipartMessagePartX part:2 of:0];
+    XCTAssertEqualObjects([PGPArmor readArmoredData:[partOnly dataUsingEncoding:NSASCIIStringEncoding] error:nil], mpPayload);
+    XCTAssertNil(multipartError);
+}
+
+- (void)testConvertArmoredDataBlocksAndBinaryPassthrough {
+    NSMutableData *expectedBinary = [NSMutableData dataWithLength:4096];
+    arc4random_buf(expectedBinary.mutableBytes, expectedBinary.length);
+    NSData *armoredKey = [[PGPArmor armored:expectedBinary as:PGPArmorPublicKey] dataUsingEncoding:NSASCIIStringEncoding];
+    XCTAssertNotNil(armoredKey);
+    NSError *readError = nil;
+    XCTAssertEqualObjects([PGPArmor readArmoredData:armoredKey error:&readError], expectedBinary);
+    XCTAssertNil(readError);
+
+    NSMutableData *combined = [armoredKey mutableCopy];
+    [combined appendData:[@"\n  \nSome text between blocks\n\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [combined appendData:armoredKey];
+    [combined appendData:[@"  \n" dataUsingEncoding:NSUTF8StringEncoding]];
+
+    for (NSArray<NSData *> *blocks in @[[PGPArmor convertArmoredData2BinaryBlocksWhenNecessary:combined error:&readError],
+                                        [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:combined error:&readError]]) {
+        XCTAssertEqual(blocks.count, 2);
+        XCTAssertEqualObjects(blocks.firstObject, expectedBinary);
+        XCTAssertEqualObjects(blocks.lastObject, expectedBinary);
+    }
+    XCTAssertNil(readError);
+
+    uint8_t rawBytes[] = {0x99, 0x02, 0x00, 0x01, 0xFF};
+    NSData *raw = [NSData dataWithBytes:rawBytes length:sizeof(rawBytes)];
+    NSArray *passthrough = [PGPArmor convertArmoredData2BinaryBlocksWhenNecessary:raw error:&readError];
+    XCTAssertEqualObjects(passthrough, @[raw]);
+    XCTAssertNil(readError);
+
+    NSData *cleartextSigned = [NSData dataWithContentsOfFile:[PGPTestUtils pathToBundledFile:@"verification-test1-signature.asc"]];
+    NSArray *cleartextBlocks = [PGPArmor convertArmoredData2BinaryBlocksWhenNecessary:cleartextSigned error:&readError];
+    XCTAssertEqual(cleartextBlocks.count, 1);
+    XCTAssertNil(readError);
+    NSData *cleartextBytes = cleartextSigned;
+    NSRange sigRange = [cleartextBytes rangeOfData:[@"-----BEGIN PGP SIGNATURE-----" dataUsingEncoding:NSASCIIStringEncoding] options:0 range:NSMakeRange(0, cleartextBytes.length)];
+    XCTAssertNotEqual(sigRange.location, NSNotFound);
+    NSString *sigArmored = [[NSString alloc] initWithData:[cleartextBytes subdataWithRange:NSMakeRange(sigRange.location, cleartextBytes.length - sigRange.location)] encoding:NSASCIIStringEncoding];
+    XCTAssertEqualObjects(cleartextBlocks.firstObject, [PGPArmor readArmored:sigArmored error:nil]);
+}
+
+- (void)testArmorMalformedInputsReturnErrorsWithoutExceptions {
+    NSArray<NSString *> *badStrings = @[
+        @"-----XXXX-----\r\n\r\nAAAA\r\n-----END XXXX-----\r\n",
+        @"-----BEGIN PGP GARBAGE-----\r\n\r\nAAAA\r\n-----END PGP GARBAGE-----\r\n",
+        @"-----BEGIN PGP MESSAGE-----\r\n",
+        @"-----BEGIN PGP MESSAGE-----\n\n=bad!\n-----END PGP MESSAGE-----\n",
+        @"-----BEGIN PGP MESSAGE-----\n\nAAAA\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        @"-----BEGIN -----\n\nAAAA\n-----END -----\n"
+    ];
+    for (NSString *bad in badStrings) {
+        NSError *error = nil;
+        NSData *decoded = [PGPArmor readArmoredData:[bad dataUsingEncoding:NSUTF8StringEncoding] error:&error];
+        XCTAssertNil(decoded, @"%@", bad);
+        XCTAssertNotNil(error);
+    }
+
+    NSError *error = nil;
+    NSData *sample = [NSData dataWithBytes:"test payload" length:12];
+    NSString *armoredNoChecksum = [PGPArmor armored:sample as:PGPArmorMessage];
+    NSMutableString *noChecksum = [armoredNoChecksum mutableCopy];
+    NSRange eqRange = [noChecksum rangeOfString:@"=" options:NSBackwardsSearch];
+    XCTAssertNotEqual(eqRange.location, NSNotFound);
+    NSUInteger lineEnd = eqRange.location + eqRange.length;
+    while (lineEnd < noChecksum.length && [noChecksum characterAtIndex:lineEnd] != '\n') lineEnd++;
+    [noChecksum replaceCharactersInRange:NSMakeRange(eqRange.location, lineEnd - eqRange.location) withString:@""];
+    NSRange blank = [noChecksum rangeOfString:@"\n\n"];
+    XCTAssertNotEqual(blank.location, NSNotFound);
+    [noChecksum insertString:@"!" atIndex:blank.location + 2];
+    error = nil;
+    XCTAssertNil([PGPArmor readArmoredData:[noChecksum dataUsingEncoding:NSASCIIStringEncoding] error:&error]);
+    XCTAssertNotNil(error);
+
+    NSData *payload = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *spaceBlankSource = [[PGPArmor armored:payload as:PGPArmorMessage] mutableCopy];
+    NSRange sepRange = [spaceBlankSource rangeOfString:@"\n\n"];
+    XCTAssertNotEqual(sepRange.location, NSNotFound);
+    [spaceBlankSource replaceCharactersInRange:NSMakeRange(sepRange.location + 1, 0) withString:@"   "];
+    NSString *spaceBlank = spaceBlankSource;
+    XCTAssertEqualObjects([PGPArmor readArmoredData:[spaceBlank dataUsingEncoding:NSASCIIStringEncoding] error:nil], payload);
+
+    NSString *partHeader = @"-----BEGIN PGP MESSAGE, PART nope-----\n\nYWJj\n-----END PGP MESSAGE, PART nope-----\n";
+    NSError *partError = nil;
+    XCTAssertNil([PGPArmor readArmoredData:[partHeader dataUsingEncoding:NSASCIIStringEncoding] error:&partError]);
+    XCTAssertNotNil(partError);
+
+    NSData *badKind = [badStrings[1] dataUsingEncoding:NSUTF8StringEncoding];
+    XCTAssertNil([PGPArmor convertArmoredData2BinaryBlocksWhenNecessary:badKind error:&error]);
+    XCTAssertNotNil(error);
+
+    const uint8_t nonASCIIHeader[] = { '-', '-', '-', '-', '-', 'B', 'E', 'G', 'I', 'N', ' ', 'P', 'G', 'P', ' ', 0xC3, 0x28, '-', '-', '-', '-', '\n' };
+    NSData *nonASCII = [NSData dataWithBytes:nonASCIIHeader length:sizeof(nonASCIIHeader)];
+    XCTAssertNil([PGPArmor readArmoredData:nonASCII error:&error]);
+    XCTAssertNotNil(error);
+}
+
 @end

@@ -105,6 +105,8 @@
 		7537A6D21F0D739A00892829 /* PGPKey+Private.h in Headers */ = {isa = PBXBuildFile; fileRef = 75804A241EED159300AC97BF /* PGPKey+Private.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D31F0D739A00892829 /* PGPExportableProtocol.h in Headers */ = {isa = PBXBuildFile; fileRef = 752DE5BA1EEE26C200637E38 /* PGPExportableProtocol.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		7537A6D41F0D739A00892829 /* PGPArmor.h in Headers */ = {isa = PBXBuildFile; fileRef = 755456BE192843E700E5526B /* PGPArmor.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A1B2C3D40100000000000003 /* PGPVerification.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000001 /* PGPVerification.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A1B2C3D40100000000000004 /* PGPVerification.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000002 /* PGPVerification.m */; };
 		7537A6D51F0D739A00892829 /* PGPPKCSEmsa.h in Headers */ = {isa = PBXBuildFile; fileRef = 7597B79A192E9C7F003ABC65 /* PGPPKCSEmsa.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D61F0D739A00892829 /* PGPPKCSEme.h in Headers */ = {isa = PBXBuildFile; fileRef = 75AE7E27194224CD004DD6A5 /* PGPPKCSEme.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D81F0D739A00892829 /* PGPCryptoCFB.h in Headers */ = {isa = PBXBuildFile; fileRef = 751056111940A76F00653C0B /* PGPCryptoCFB.h */; settings = {ATTRIBUTES = (Private, ); }; };
@@ -256,6 +258,8 @@
 		7547A6CE1F008437002C2145 /* libz.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libz.tbd; path = usr/lib/libz.tbd; sourceTree = SDKROOT; };
 		7547A6D01F0085E8002C2145 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS11.0.sdk/System/Library/Frameworks/Security.framework; sourceTree = DEVELOPER_DIR; };
 		755456BE192843E700E5526B /* PGPArmor.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PGPArmor.h; sourceTree = "<group>"; };
+		A1B2C3D40100000000000001 /* PGPVerification.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PGPVerification.h; sourceTree = "<group>"; };
+		A1B2C3D40100000000000002 /* PGPVerification.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPVerification.m; sourceTree = "<group>"; };
 		755456BF192843E700E5526B /* PGPArmor.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PGPArmor.m; sourceTree = "<group>"; };
 		75572E281ED2193C00205871 /* PGPCryptoHash.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PGPCryptoHash.h; sourceTree = "<group>"; };
 		7561B68C1F65E121001D2AD6 /* NSArray+PGPUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "NSArray+PGPUtils.h"; sourceTree = "<group>"; };
@@ -553,6 +557,8 @@
 				75BF43E11F504D0F004334DE /* PGPKeyGenerator.m */,
 				752DE5BA1EEE26C200637E38 /* PGPExportableProtocol.h */,
 				755456BE192843E700E5526B /* PGPArmor.h */,
+				A1B2C3D40100000000000001 /* PGPVerification.h */,
+				A1B2C3D40100000000000002 /* PGPVerification.m */,
 				755456BF192843E700E5526B /* PGPArmor.m */,
 				7597B79A192E9C7F003ABC65 /* PGPPKCSEmsa.h */,
 				7597B79B192E9C7F003ABC65 /* PGPPKCSEmsa.m */,
@@ -697,6 +703,7 @@
 				7537A6D31F0D739A00892829 /* PGPExportableProtocol.h in Headers */,
 				75F74E481F4383C50054231C /* PGPDSA.h in Headers */,
 				7537A6D41F0D739A00892829 /* PGPArmor.h in Headers */,
+				A1B2C3D40100000000000003 /* PGPVerification.h in Headers */,
 				751373CA1F6537490067A343 /* PGPPublicKeyPacket+Private.h in Headers */,
 				751373D71F6537490067A343 /* PGPSignatureSubpacket+Private.h in Headers */,
 				751373D41F6537490067A343 /* PGPSignaturePacket+Private.h in Headers */,
@@ -878,6 +885,7 @@
 				751373C31F6537490067A343 /* PGPOnePassSignaturePacket.m in Sources */,
 				7561B68F1F65E121001D2AD6 /* NSArray+PGPUtils.m in Sources */,
 				750F895F1F0D6EF100B99726 /* PGPArmor.m in Sources */,
+				A1B2C3D40100000000000004 /* PGPVerification.m in Sources */,
 				751373BD1F6537490067A343 /* PGPCompressedPacket.m in Sources */,
 				750F89601F0D6EF100B99726 /* PGPPKCSEmsa.m in Sources */,
 				751373DF1F6537490067A343 /* PGPSymmetricallyEncryptedDataPacket.m in Sources */,
@@ -1004,7 +1012,7 @@
 					"@loader_path/../Frameworks",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 10.15;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				OTHER_LDFLAGS = (
 					"-ObjC",
 					"-all_load",
@@ -1029,7 +1037,7 @@
 					"@loader_path/../Frameworks",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 10.15;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				OTHER_LDFLAGS = (
 					"-ObjC",
 					"-all_load",

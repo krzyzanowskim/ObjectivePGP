@@ -35,26 +35,16 @@ function build_framework {
         SYMROOT="${SYMROOT}.${sdk}" \
         OBJROOT="${OBJROOT}.${sdk}" \
         PLATFORM_NAME="${PLATFORM_NAME}" \
+        OTHER_CFLAGS="-fvisibility=default -Wno-error=implicit-int-float-conversion" \
         build
 }
 
 # Build frameworks
-SDKs=(`xcrun xcodebuild -showsdks | grep -Eo "iphone.*|macosx11.*|macosx12.*|macosx13.*|macosx14.*"`)
+SDKs=(`xcrun xcodebuild -showsdks | grep -Eo "iphone.*|macosx.*" | sort -u`)
 for sdk in "${SDKs[@]}"; do
     build_framework "${sdk}"
 done
 
-
-# Per platform .framework
-mkdir -p "${SCRIPT_DIR}/../Frameworks/iphoneos/"
-ditto "${BUILD_DIR}/${CONFIGURATION}-iphoneos/${TARGET_NAME}.framework"      "${SCRIPT_DIR}/../Frameworks/iphoneos/${TARGET_NAME}.xcframework"
-ditto "${BUILD_DIR}/${CONFIGURATION}-iphoneos/${TARGET_NAME}.framework.dSYM" "${SCRIPT_DIR}/../Frameworks/iphoneos/${TARGET_NAME}.xcframework.dSYM"
-mkdir -p "${SCRIPT_DIR}/../Frameworks/iphonesimulator/"
-ditto "${BUILD_DIR}/${CONFIGURATION}-iphonesimulator/${TARGET_NAME}.framework"      "${SCRIPT_DIR}/../Frameworks/iphonesimulator/${TARGET_NAME}.xcframework"
-ditto "${BUILD_DIR}/${CONFIGURATION}-iphonesimulator/${TARGET_NAME}.framework.dSYM" "${SCRIPT_DIR}/../Frameworks/iphonesimulator/${TARGET_NAME}.xcframework.dSYM"
-mkdir -p "${SCRIPT_DIR}/../Frameworks/macos/"
-ditto "${BUILD_DIR}/${CONFIGURATION}/${TARGET_NAME}.framework"      "${SCRIPT_DIR}/../Frameworks/macos/${TARGET_NAME}.xcframework"
-ditto "${BUILD_DIR}/${CONFIGURATION}/${TARGET_NAME}.framework.dSYM" "${SCRIPT_DIR}/../Frameworks/macos/${TARGET_NAME}.xcframework.dSYM"
 
 # XCFramework
 mkdir -p "${SCRIPT_DIR}/../Frameworks"
@@ -66,7 +56,7 @@ xcrun xcodebuild -quiet -create-xcframework \
 	-output "${SCRIPT_DIR}/../Frameworks/${TARGET_NAME}.xcframework"
 	
 echo "Signing xcframework"
-xcrun codesign --timestamp -s "Apple Distribution" "${SCRIPT_DIR}/../Frameworks/${TARGET_NAME}.xcframework"
+xcrun codesign --timestamp -s "${CODESIGN_IDENTITY:-Apple Distribution}" "${SCRIPT_DIR}/../Frameworks/${TARGET_NAME}.xcframework"
 
 
 # No need to strip frameworks since no combined platforms in a single framework

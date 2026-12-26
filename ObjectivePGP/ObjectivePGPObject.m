@@ -41,6 +41,18 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@interface ObjectivePGP ()
++ (nullable NSData *)decryptData:(NSData *)data
+             usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys
+                verificationKeys:(nullable NSArray<PGPKey *> *)verificationKeys
+                 verifySignature:(BOOL)verifySignature
+              certifyWithRootKey:(BOOL)certifyWithRootKey
+              passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock
+             verificationResult:(PGPVerification * __autoreleasing _Nullable * _Nullable)verificationResult
+                 decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError;
++ (PGPVerification *)verifyPackets:(NSArray *)accumulatedPackets usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock;
+@end
+
 @implementation ObjectivePGP
 
 - (instancetype)init {
@@ -71,13 +83,13 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - Encrypt & Decrypt
 
 + (nullable NSData *)decrypt:(NSData *)data andVerifySignature:(BOOL)verifySignature usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock error:(NSError * __autoreleasing _Nullable *)error {
-    if (verifySignature) {
-        int isVerified;
-        return [self decrypt:data verified:&isVerified certifyWithRootKey:NO usingKeys:keys passphraseForKey:passphraseBlock decryptionError:error verificationError:error];
+    NSError *decryptError = nil;
+    PGPVerification *verificationResult = nil;
+    NSData *plaintext = [self decryptData:data usingDecryptionKeys:keys verificationKeys:keys verifySignature:verifySignature certifyWithRootKey:NO passphraseForKey:passphraseBlock verificationResult:&verificationResult decryptionError:&decryptError];
+    if (error) {
+        *error = decryptError ?: verificationResult.verificationError;
     }
-    else {
-        return [self decrypt:data verified:nil certifyWithRootKey:NO usingKeys:keys passphraseForKey:passphraseBlock decryptionError:error verificationError:error];
-    }
+    return plaintext;
 }
 
 + (nullable NSData *)decrypt:(NSData *)data verified:(int * _Nullable)verified usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError {
@@ -85,22 +97,82 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (nullable NSData *)decrypt:(NSData *)data verified:(int * _Nullable)verified certifyWithRootKey:(BOOL)certifyWithRootKey usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError {
-    PGPAssertClass(data, NSData);
-    PGPAssertClass(keys, NSArray);
+    PGPErrorCode verificationCode = PGPErrorNone;
+    NSData *plaintext = [self decrypt:data verified:(verified ? &verificationCode : NULL) certifyWithRootKey:certifyWithRootKey usingDecryptionKeys:keys verificationKeys:keys passphraseForKey:passphraseForKeyBlock decryptionError:decryptionError verificationError:verificationError];
+    if (verified) {
+        *verified = (int)verificationCode;
+    }
+    return plaintext;
+}
 
-    // TODO: Decrypt all messages
-    let binaryMessage = [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:data error:decryptionError].firstObject;
++ (nullable NSData *)decrypt:(NSData *)data usingKeys:(NSArray<PGPKey *> *)decryptionKeys andVerifyUsingKeys:(nullable NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock error:(NSError * __autoreleasing _Nullable *)error {
+    NSError *decryptError = nil;
+    PGPVerification *verificationResult = nil;
+    NSData *plaintext = [self decryptData:data usingDecryptionKeys:decryptionKeys verificationKeys:verificationKeys verifySignature:(verificationKeys != nil) certifyWithRootKey:NO passphraseForKey:passphraseBlock verificationResult:&verificationResult decryptionError:&decryptError];
+    if (error) {
+        *error = decryptError ?: verificationResult.verificationError;
+    }
+    return plaintext;
+}
+
++ (nullable NSData *)decrypt:(NSData *)data verified:(PGPErrorCode * _Nullable)verified usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError {
+    return [self decrypt:data verified:verified certifyWithRootKey:NO usingDecryptionKeys:decryptionKeys verificationKeys:verificationKeys passphraseForKey:passphraseForKeyBlock decryptionError:decryptionError verificationError:verificationError];
+}
+
++ (nullable NSData *)decrypt:(NSData *)data verified:(PGPErrorCode * _Nullable)verified certifyWithRootKey:(BOOL)certifyWithRootKey usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError {
+    NSError *decryptError = nil;
+    PGPVerification *verificationResult = nil;
+    NSData *plaintext = [self decryptData:data usingDecryptionKeys:decryptionKeys verificationKeys:verificationKeys verifySignature:(verified != nil || verificationError != nil) certifyWithRootKey:certifyWithRootKey passphraseForKey:passphraseForKeyBlock verificationResult:&verificationResult decryptionError:&decryptError];
+    if (decryptionError) {
+        *decryptionError = decryptError;
+    }
+    if (verified) {
+        *verified = (int)(plaintext ? verificationResult.verificationCode : (decryptError ? decryptError.code : PGPErrorInvalidMessage));
+    }
+    if (verificationError) {
+        *verificationError = verificationResult.verificationError;
+    }
+    return plaintext;
+}
+
++ (nullable NSData *)decrypt:(NSData *)data verify:(PGPVerification * __autoreleasing _Nullable * _Nullable)verification usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(nullable NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError {
+    return [self decryptData:data usingDecryptionKeys:decryptionKeys verificationKeys:verificationKeys verifySignature:(verification != nil) certifyWithRootKey:NO passphraseForKey:passphraseForKeyBlock verificationResult:verification decryptionError:decryptionError];
+}
+
++ (nullable NSData *)decryptData:(NSData *)data
+             usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys
+                verificationKeys:(nullable NSArray<PGPKey *> *)verificationKeys
+                 verifySignature:(BOOL)verifySignature
+              certifyWithRootKey:(BOOL)certifyWithRootKey
+              passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock
+             verificationResult:(PGPVerification * __autoreleasing _Nullable * _Nullable)verificationResult
+                 decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError {
+    PGPAssertClass(data, NSData);
+    PGPAssertClass(decryptionKeys, NSArray);
+    if (verificationKeys) {
+        PGPAssertClass(verificationKeys, NSArray);
+    }
+    if (verificationResult) {
+        *verificationResult = nil;
+    }
+
+    NSError *armorError = nil;
+    let binaryMessage = [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:data error:&armorError].firstObject;
     if (!binaryMessage) {
         if (decryptionError) {
-            *decryptionError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unable to decrypt. Invalid message to decrypt." }];
+            *decryptionError = armorError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unable to decrypt. Invalid message to decrypt." }];
         }
         return nil;
     }
 
     // Parse packets. Decrypt encrypted packages if needed
     let allPackets = [ObjectivePGP readPacketsFromData:binaryMessage];
-    let decryptedPackets = [self decryptPacketsIfNeeded:allPackets usingKeys:keys passphrase:passphraseForKeyBlock error:decryptionError];
-    if (decryptionError && *decryptionError) {
+    NSError *decryptError = nil;
+    let decryptedPackets = [self decryptPacketsIfNeeded:allPackets usingKeys:decryptionKeys passphrase:passphraseForKeyBlock error:&decryptError];
+    if (!decryptedPackets || decryptError) {
+        if (decryptionError) {
+            *decryptionError = decryptError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unable to decrypt." }];
+        }
         return nil;
     }
 
@@ -120,18 +192,10 @@ NS_ASSUME_NONNULL_BEGIN
         return nil;
     }
 
-    // Verify
-    if (verified) {
-        if (![self verifyPackets:decryptedPackets usingKeys:keys certifyWithRootKey:certifyWithRootKey passphraseForKey:passphraseForKeyBlock error:verificationError]) {
-            if (verificationError) {
-                *verified = (int)((*verificationError).code);
-            }
-            else {
-                *verified = PGPErrorInvalidSignature;
-            }
-        }
-        else {
-            *verified = 0;
+    if (verifySignature) {
+        PGPVerification *result = [self verifyPackets:decryptedPackets usingKeys:verificationKeys ?: @[] certifyWithRootKey:certifyWithRootKey passphraseForKey:passphraseForKeyBlock];
+        if (verificationResult) {
+            *verificationResult = result;
         }
     }
 
@@ -475,6 +539,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)verify:(NSData *)signedData withSignature:(nullable NSData *)detachedSignature usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock error:(NSError * __autoreleasing _Nullable *)error {
     PGPAssertClass(signedData, NSData);
+    if (error) {
+        *error = nil;
+    }
 
     let binaryMessages = [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:signedData error:error];
     // TODO: Process all messages
@@ -498,12 +565,19 @@ NS_ASSUME_NONNULL_BEGIN
                 let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
                 if (!issuerKey) {
                     if (error) {
-                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key." }];
+                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
                     }
                     return NO;
                 }
-                return [signaturePacket verifyData:binarySignedData publicKey:issuerKey error:error];
+                BOOL isValid = [signaturePacket verifyData:binarySignedData publicKey:issuerKey error:error];
+                if (!isValid && error && !*error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
+                }
+                return isValid;
             }
+        }
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
         }
         return NO;
     }
@@ -536,18 +610,22 @@ NS_ASSUME_NONNULL_BEGIN
         }
     }
 
-    return [self verifyPackets:accumulatedPackets usingKeys:keys certifyWithRootKey:certifyWithRootKey passphraseForKey:passphraseForKeyBlock error:error];
+    PGPVerification *verificationResult = [self verifyPackets:accumulatedPackets usingKeys:keys certifyWithRootKey:certifyWithRootKey passphraseForKey:passphraseForKeyBlock];
+    if (error) {
+        *error = verificationResult.verificationError;
+    }
+    return verificationResult.verificationCode == PGPErrorNone;
 }
 
 + (BOOL)verify:(NSData *)signedData withSignature:(nullable NSData *)detachedSignature usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock error:(NSError * __autoreleasing _Nullable *)error {
     return [self verify:signedData withSignature:detachedSignature usingKeys:keys certifyWithRootKey:NO passphraseForKey:passphraseForKeyBlock error:error];
 }
 
-+ (BOOL)verifyPackets:(NSArray *)accumulatedPackets usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock error:(NSError * __autoreleasing _Nullable *)error {
-    // PGPSignaturePacket * _Nullable signaturePacket = nil;
++ (PGPVerification *)verifyPackets:(NSArray *)accumulatedPackets usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock {
+    PGPVerification *result = [PGPVerification new];
     let signatures = [NSMutableArray<PGPSignaturePacket *> array];
     PGPLiteralPacket * _Nullable literalPacket = nil;
-    
+
     int onePassSignatureCount = 0;
     int signatureCount = 0;
     for (PGPPacket *packet in accumulatedPackets) {
@@ -556,7 +634,6 @@ NS_ASSUME_NONNULL_BEGIN
                 // ignore here
                 break;
             case PGPOnePassSignaturePacketTag:
-                // ignore here, but should check if the number of one-pass-sig is equal to attached signatures
                 onePassSignatureCount++;
                 break;
             case PGPLiteralDataPacketTag:
@@ -576,60 +653,49 @@ NS_ASSUME_NONNULL_BEGIN
         }
     }
 
+    NSError *verificationError = nil;
     if (onePassSignatureCount != signatureCount) {
-        if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingSignature userInfo:@{ NSLocalizedDescriptionKey: @"Message is not properly signed." }];
-        }
-        return NO;
+        verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingSignature userInfo:@{ NSLocalizedDescriptionKey: @"Message is not properly signed." }];
+    } else if (signatures.count == 0) {
+        verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorNotSigned userInfo:@{ NSLocalizedDescriptionKey: @"Message is not signed." }];
+    } else if (!literalPacket || !literalPacket.literalRawData) {
+        verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Message is not valid. Missing literal data." }];
     }
 
-    if (signatures.count == 0) {
-        if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorNotSigned userInfo:@{ NSLocalizedDescriptionKey: @"Message is not signed." }];
-        }
-        return NO;
-    }
-
-    if (!literalPacket) {
-        if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Message is not valid. Missing literal data." }];
-        }
-        return NO;
-    }
-
-
-    // Validate signatures
-    BOOL isValid = YES;
-
-    for (PGPSignaturePacket *signaturePacket in signatures) {
-        if (!isValid) {
-            continue;
-        }
-
-        let signedLiteralData = literalPacket.literalRawData;
-        isValid = signedLiteralData && (!error || (error && *error == nil));
-        if (isValid) {
+    if (!verificationError) {
+        for (PGPSignaturePacket *signaturePacket in signatures) {
             let issuerKeyID = signaturePacket.issuerKeyID;
-            isValid = issuerKeyID != nil;
-            if (isValid) {
-                let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
-                isValid = issuerKey != nil;
-                if (!isValid) {
-                    if (error) {
-                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key." }];
-                    }
-                    continue;
-                }
-                isValid = isValid && [signaturePacket verifyData:signedLiteralData publicKey:issuerKey error:error];
-                
-                if (certifyWithRootKey) {
-                    isValid = isValid && [self verifyCertification:issuerKey usingKeys:keys error:error];
-                }
+            if (!issuerKeyID) {
+                verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature has no issuer key ID." }];
+                break;
             }
+
+            let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
+            if (!issuerKey) {
+                verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
+                break;
+            }
+
+            NSError *verifyError = nil;
+            BOOL isValid = [signaturePacket verifyData:literalPacket.literalRawData publicKey:issuerKey error:&verifyError];
+            if (isValid && certifyWithRootKey) {
+                isValid = [self verifyCertification:issuerKey usingKeys:keys error:&verifyError];
+            }
+            if (!isValid) {
+                PGPErrorCode code = verifyError ? (PGPErrorCode)verifyError.code : PGPErrorInvalidSignature;
+                verificationError = verifyError ?: [NSError errorWithDomain:PGPErrorDomain code:code userInfo:@{ NSLocalizedDescriptionKey: @"Signature verification failed." }];
+                break;
+            }
+            result.keyID = issuerKeyID;
         }
     }
 
-    return isValid;
+    if (verificationError) {
+        result.verificationCode = (PGPErrorCode)verificationError.code;
+        result.verificationError = verificationError;
+        result.keyID = nil;
+    }
+    return result;
 }
 
 + (BOOL)verifyCertification:(PGPKey*)issuerKey usingKeys:(NSArray<PGPKey *> *)keys error:(NSError * __autoreleasing _Nullable *)error {

@@ -6,15 +6,15 @@
 	<dict>
 		<key>Headers/ObjectivePGP.h</key>
 		<data>
-		kgG+xJU2hwCrdDuHdZG4Q42Nbnc=
+		korpUmd61CpmUE9d/cKCdcpq+Pg=
 		</data>
 		<key>Headers/ObjectivePGPObject.h</key>
 		<data>
-		dB1F+X/bH3CctatS4jpoMTVUQpQ=
+		U2e514Zx2K6ZCVBs/Uz4dUnFL8s=
 		</data>
 		<key>Headers/PGPArmor.h</key>
 		<data>
-		9rW1/GdlMvFId1xv+F0v6fD89no=
+		paGQCyXHFHWlBQCJIhabAKwjb6I=
 		</data>
 		<key>Headers/PGPExportableProtocol.h</key>
 		<data>
@@ -46,7 +46,7 @@
 		</data>
 		<key>Headers/PGPPartialKey.h</key>
 		<data>
-		sRFglttHc1+Sswu6Usa3ZhNbZ8o=
+		QTID8BZEfIKxZBgh9hOlc49PDGw=
 		</data>
 		<key>Headers/PGPPartialSubKey.h</key>
 		<data>
@@ -54,15 +54,19 @@
 		</data>
 		<key>Headers/PGPTypes.h</key>
 		<data>
-		LaaGJshRQURU4zgiIRQIJ/GnJEc=
+		b2FaCay328CUy9On9ZePj4LTQjE=
 		</data>
 		<key>Headers/PGPUser.h</key>
 		<data>
 		IgArSnpuVy5dewd9SekOSirFjXc=
 		</data>
+		<key>Headers/PGPVerification.h</key>
+		<data>
+		rcvkYG2HaFApweh4SMUc6Tec3F0=
+		</data>
 		<key>Info.plist</key>
 		<data>
-		aomHfWAxo226CD8fcd0g+OHF3b4=
+		G1jJNJOP8eY8FnX0SDOObkXfZBM=
 		</data>
 		<key>LICENSE.txt</key>
 		<data>
@@ -130,7 +134,7 @@
 		</data>
 		<key>PrivateHeaders/PGPDSA.h</key>
 		<data>
-		EyqI0HPU2TY+OWr5GwYWzKGUuP8=
+		qb6RaI2nV2hQJLlyJdboDp1L3Zo=
 		</data>
 		<key>PrivateHeaders/PGPEC.h</key>
 		<data>
@@ -339,21 +343,21 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			FB93PM7m/Nbd7eJMQDc4vkuPYd0NfsQ0V4rBFtG0bvw=
+			5CrfuvnjB72dB4iyxwV4WqPhJyF/tiQRn5VaccE/YjA=
 			</data>
 		</dict>
 		<key>Headers/ObjectivePGPObject.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			aNHRbAD9N83l/bOELz4BGmEftms5UC4RsjzDhrzN3ho=
+			2ZrakmcadR7gHHnoMlnUaA6ssBgKdbMhAwp/Ql3vjiY=
 			</data>
 		</dict>
 		<key>Headers/PGPArmor.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			ksqTt/w4Hn5uBTu46upolNPKK24QlGt0qhe6qk6qBd8=
+			CE/4TkFDH1tncEWVu6qpW6QXR3eHB4vFwv4nYQYyWcY=
 			</data>
 		</dict>
 		<key>Headers/PGPExportableProtocol.h</key>
@@ -409,7 +413,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			5s9Yq7+53K6W9FqfyzPKBQXQ+H5UTp+K0lhM7uzl9wo=
+			9HhvMSnIbSFBY3eTLyI6OiRkmB6j9nJ+CWIAZWi8bw0=
 			</data>
 		</dict>
 		<key>Headers/PGPPartialSubKey.h</key>
@@ -423,7 +427,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			WBm9B0onpOH4HioFtwu2R9112Giko3Kx5DCDpFtpHQE=
+			gq0ecMBSbeh1xlEv8TYLPma0qVzqsfLi8qLT1GOmWBA=
 			</data>
 		</dict>
 		<key>Headers/PGPUser.h</key>
@@ -431,6 +435,13 @@
 			<key>hash2</key>
 			<data>
 			VRtsecUs1puXDgl8IaI1sggPC7vNRCjjJATzBZ4DgJo=
+			</data>
+		</dict>
+		<key>Headers/PGPVerification.h</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			6csE1ZtLKvbZOJAIvFnhKQccb1/vB4hnCJPHE/WmYjY=
 			</data>
 		</dict>
 		<key>LICENSE.txt</key>
@@ -549,7 +560,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			lcnmch3POSLk3M1vcTHLdmVWp+Vi5JexBCdmVAAVnOg=
+			1lAgDFtp4i57zXL33+k6J2zOPiL+f+U7VImQSqGzxp4=
 			</data>
 		</dict>
 		<key>PrivateHeaders/PGPEC.h</key>

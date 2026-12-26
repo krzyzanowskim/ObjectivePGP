@@ -8,6 +8,7 @@
 
 #import <ObjectivePGP/PGPKey.h>
 #import <ObjectivePGP/PGPKeyring.h>
+#import <ObjectivePGP/PGPVerification.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -138,6 +139,28 @@ NS_ASSUME_NONNULL_BEGIN
  */
 
 + (nullable NSData *)decrypt:(NSData *)data verified:(int * _Nullable)verified certifyWithRootKey:(BOOL)certifyWithRootKey usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError;
+
+/**
+ Decrypt PGP encrypted data using separate keys for decryption and signature verification.
+
+ @param decryptionKeys private keys to use to decrypt.
+ @param verificationKeys public keys to use to verify the signature. If nil, the signature is not verified.
+ */
++ (nullable NSData *)decrypt:(NSData *)data usingKeys:(NSArray<PGPKey *> *)decryptionKeys andVerifyUsingKeys:(nullable NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock error:(NSError * __autoreleasing _Nullable *)error;
+
+/**
+ Decrypt PGP encrypted data with separate decryption and verification keys.
+ `verified` receives `PGPErrorNone` (0) on successful verification, or the failure error code (including decryption failure).
+ */
++ (nullable NSData *)decrypt:(NSData *)data verified:(PGPErrorCode * _Nullable)verified usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError;
+
++ (nullable NSData *)decrypt:(NSData *)data verified:(PGPErrorCode * _Nullable)verified certifyWithRootKey:(BOOL)certifyWithRootKey usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError verificationError:(NSError * __autoreleasing _Nullable *)verificationError;
+
+/**
+ Decrypt PGP encrypted data and return detailed verification information (signer keyID, code, and error).
+ `verification` is set to nil when decryption fails or signature verification is not performed.
+ */
++ (nullable NSData *)decrypt:(NSData *)data verify:(PGPVerification * __autoreleasing _Nullable * _Nullable)verification usingDecryptionKeys:(NSArray<PGPKey *> *)decryptionKeys verificationKeys:(nullable NSArray<PGPKey *> *)verificationKeys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseForKeyBlock decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError;
 
 
 /**
