@@ -29,10 +29,26 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (void)getLengthFromNewFormatOctets:(NSData *)lengthOctetsData bodyLength:(NSUInteger *)bodyLength bytesCount:(UInt8 *)bytesCount isPartial:(nullable BOOL *)isPartial {
+    if (lengthOctetsData.length < 1) {
+        *bodyLength = 0;
+        *bytesCount = 0;
+        return;
+    }
     const UInt8 *lengthOctets = lengthOctetsData.bytes;
 
     // should check for partial? Is partial data expected?
     BOOL isExpectingPartialData = isPartial ? YES : NO;
+    NSUInteger requiredOctets = 1;
+    if (lengthOctets[0] >= 192 && (lengthOctets[0] < 224 || (!isExpectingPartialData && lengthOctets[0] < 255))) {
+        requiredOctets = 2;
+    } else if (lengthOctets[0] == 255) {
+        requiredOctets = 5;
+    }
+    if (lengthOctetsData.length < requiredOctets) {
+        *bodyLength = 0;
+        *bytesCount = 0;
+        return;
+    }
 
     if (lengthOctets[0] < 192) {
         // 4.2.2.1.  One-Octet Length
@@ -84,6 +100,9 @@ NS_ASSUME_NONNULL_BEGIN
     BOOL isPartial = NO;
     let lengthOctets = [data subdataWithRange:(NSRange){1, MIN((NSUInteger)5, data.length - 1)}];
     [PGPPacketHeader getLengthFromNewFormatOctets:lengthOctets bodyLength:&bodyLength bytesCount:&lengthOctetsCount isPartial:&isPartial];
+    if (lengthOctetsCount == 0) {
+        return nil;
+    }
 
     PGPPacketHeader *header = [PGPPacketHeader new];
     header.packetTag = packetTag;
@@ -117,11 +136,17 @@ NS_ASSUME_NONNULL_BEGIN
     UInt32 bodyLength = 0;
     switch (bodyLengthType) {
         case 0: {
+            if (data.length < 2) {
+                return nil;
+            }
             NSRange range = (NSRange){1, 1};
             [data getBytes:&bodyLength range:range];
             headerLength = (UInt32)(1 + range.length);
         } break;
         case 1: {
+            if (data.length < 3) {
+                return nil;
+            }
             UInt16 bLen = 0;
             NSRange range = (NSRange){1, 2};
             [data getBytes:&bLen range:range];
@@ -130,6 +155,9 @@ NS_ASSUME_NONNULL_BEGIN
             headerLength = (UInt32)(1 + range.length);
         } break;
         case 2: {
+            if (data.length < 5) {
+                return nil;
+            }
             NSRange range = (NSRange){1, 4};
             [data getBytes:&bodyLength range:range];
             bodyLength = CFSwapInt32BigToHost(bodyLength);

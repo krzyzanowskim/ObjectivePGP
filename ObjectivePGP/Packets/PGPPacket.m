@@ -83,6 +83,13 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSData *)readPacketBody:(NSData *)data headerLength:(UInt32 *)headerLength consumedBytes:(nullable NSUInteger *)consumedBytes packetTag:(nullable PGPPacketTag *)tag indeterminateLength:(nullable BOOL *)indeterminateLength {
     NSParameterAssert(headerLength);
 
+    if (data.length < 1) {
+        if (consumedBytes) {
+            *consumedBytes = 0;
+        }
+        return nil;
+    }
+
     UInt8 headerByte = 0;
     [data getBytes:&headerByte range:(NSRange){0, 1}];
 
@@ -102,6 +109,13 @@ NS_ASSUME_NONNULL_BEGIN
         header = [PGPPacketHeader newFormatHeaderFromData:data];
     } else {
         header = [PGPPacketHeader oldFormatHeaderFromData:data];
+    }
+
+    if (!header) {
+        if (consumedBytes) {
+            *consumedBytes = data.length;
+        }
+        return nil;
     }
 
     if (header.isIndeterminateLength) {
@@ -127,6 +141,12 @@ NS_ASSUME_NONNULL_BEGIN
         let partialData = [data subdataWithRange:(NSRange){header.headerLength - 1, data.length - (header.headerLength - 1)}];
         NSUInteger partialConsumedBytes = 0;
         let concatenatedData = [PGPPacket readPartialData:partialData consumedBytes:&partialConsumedBytes];
+        if (!concatenatedData) {
+            if (consumedBytes) {
+                *consumedBytes = data.length;
+            }
+            return nil;
+        }
         if (consumedBytes) {
             *consumedBytes = partialConsumedBytes + 1;
         }
@@ -140,12 +160,16 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 // Read partial data. Part by part and return concatenated body data
-+ (NSData *)readPartialData:(NSData *)data consumedBytes:(NSUInteger *)consumedBytes {
++ (nullable NSData *)readPartialData:(NSData *)data consumedBytes:(NSUInteger *)consumedBytes {
     BOOL hasMoreData = YES;
     NSUInteger offset = 0;
     let accumulatedData = [NSMutableData dataWithCapacity:data.length];
 
     while (hasMoreData) {
+        if (offset >= data.length) {
+            return nil;
+        }
+
         BOOL isPartial = NO;
         NSUInteger partBodyLength = 0;
         UInt8  partLengthOctets = 0;
@@ -153,12 +177,13 @@ NS_ASSUME_NONNULL_BEGIN
         // length + body
         let partData = [data subdataWithRange:(NSRange){offset, data.length - offset}];
         [PGPPacketHeader getLengthFromNewFormatOctets:partData bodyLength:&partBodyLength bytesCount:&partLengthOctets isPartial:&isPartial];
+        if (partLengthOctets == 0 || partLengthOctets > data.length - offset || partBodyLength > data.length - offset - partLengthOctets) {
+            return nil;
+        }
 
         // the last Body Length header can be a zero-length header.
         // in that case just skip it.
         if (partBodyLength > 0) {
-            partBodyLength = MIN(partBodyLength, data.length - offset);
-
             // Append just body. Skip the length bytes.
             let partBodyData = [data subdataWithRange:(NSRange){offset + partLengthOctets, partBodyLength}];
             [accumulatedData appendData:partBodyData];

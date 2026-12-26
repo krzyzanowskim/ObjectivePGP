@@ -11,6 +11,7 @@
 
 #import <ObjectivePGP/ObjectivePGP.h>
 #import "PGPMacros+Private.h"
+#import "PGPPacket.h"
 #import <ObjectivePGP/PGPPartialKey+Private.h>
 #import <ObjectivePGP/PGPSignaturePacket.h>
 #import "PGPTestUtils.h"
@@ -563,6 +564,36 @@
   let message = [@"€" dataUsingEncoding:NSUTF8StringEncoding];
   XCTAssertNotNil(message);
   [ObjectivePGP readKeysFromData:message error:nil];
+}
+
+- (void)testMalformedPartialLengthPacket {
+    NSArray<NSData *> *inputs = @[
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xE0, 0x41, 0xE0} length:4],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xE0, 0x41} length:3],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xE0} length:2],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xFF} length:2],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xC0} length:2],
+        [NSData dataWithBytes:(const UInt8[]){0xCB} length:1],
+        [NSData dataWithBytes:(const UInt8[]){0x80} length:1],
+        [NSData dataWithBytes:(const UInt8[]){0x81, 0x00} length:2],
+        [NSData dataWithBytes:(const UInt8[]){0x82, 0x00, 0x00} length:3],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xE2, 0x41, 0x00} length:4],
+        [NSData dataWithBytes:(const UInt8[]){0xCB, 0xE2, 0x41, 0x42} length:4],
+        [[PGPArmor armored:[NSData dataWithBytes:(const UInt8[]){0xCB, 0xE0, 0x41, 0xE0} length:4] as:PGPArmorPublicKey] dataUsingEncoding:NSUTF8StringEncoding],
+    ];
+    for (NSData *data in inputs) {
+        XCTAssertNoThrow([ObjectivePGP readKeysFromData:data error:nil]);
+        XCTAssertNoThrow([ObjectivePGP recipientsKeyIDForMessage:data error:nil]);
+        XCTAssertNoThrow([ObjectivePGP decrypt:data andVerifySignature:NO usingKeys:@[] passphraseForKey:nil error:nil]);
+    }
+
+    UInt8 validPartial[] = {0xCB, 0xE1, 'h', 'e', 0xE0, 'l', 0x02, 'l', 'o'};
+    NSData *validData = [NSData dataWithBytes:validPartial length:sizeof(validPartial)];
+    UInt32 headerLength = 0;
+    NSUInteger consumedBytes = 0;
+    NSData *body = [PGPPacket readPacketBody:validData headerLength:&headerLength consumedBytes:&consumedBytes packetTag:nil indeterminateLength:nil];
+    XCTAssertEqualObjects(body, [@"hello" dataUsingEncoding:NSUTF8StringEncoding]);
+    XCTAssertEqual(consumedBytes, sizeof(validPartial));
 }
 
 - (void)testExpirationDateIssue146 {

@@ -42,6 +42,12 @@ NS_ASSUME_NONNULL_BEGIN
  *  @return Packet instance object
  */
 + (nullable PGPPacket *)packetWithData:(NSData *)packetData offset:(NSUInteger)offset consumedBytes:(nullable NSUInteger *)consumedBytes {
+    if (offset >= packetData.length) {
+        if (consumedBytes) {
+            *consumedBytes = 0;
+        }
+        return nil;
+    }
     // parse header and get actual header data
     PGPPacketTag packetTag = 0;
     UInt32 headerLength = 0;
