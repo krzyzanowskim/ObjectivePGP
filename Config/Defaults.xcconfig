@@ -131,7 +131,7 @@ EXCLUDED_RECURSIVE_SEARCH_PATH_SUBDIRECTORIES =  *.bundle $(inherited)
 
 // :MARK: -Custom Definitions/Macros
 // Always export symbols.
-PGP_PREPROCESSOR_DEFINITIONS_COMMON = $(inherited) PGP_APP_EXPORT_SYMBOLS=1
+PGP_PREPROCESSOR_DEFINITIONS_COMMON = $(inherited) PGP_APP_EXPORT_SYMBOLS=1 OPENSSL_SUPPRESS_DEPRECATED
 // Config files that include this one and want to change this setting should override and that override should have $(PGP_PREPROCESSOR_DEFINITIONS_COMMON) but not $(inherited) because that refers to the higher level in the hierarchy, not earlier in the xcconfig file.
 GCC_PREPROCESSOR_DEFINITIONS = $(PGP_PREPROCESSOR_DEFINITIONS_COMMON)
 
