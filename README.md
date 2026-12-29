@@ -6,7 +6,11 @@
 [![Twitter](https://img.shields.io/badge/twitter-@krzyzanowskim-blue.svg?style=flat)](http://twitter.com/krzyzanowskim)
 
 
-**ObjectivePGP** is an implementation of [OpenPGP](https://en.wikipedia.org/wiki/Pretty_Good_Privacy#OpenPGP) protocol for iOS and macOS. OpenPGP is the most widely used email encryption standard. It is defined by the OpenPGP Working Group of the Internet Engineering Task Force (IETF).
+**ObjectivePGP** is an implementation of the [OpenPGP](https://en.wikipedia.org/wiki/Pretty_Good_Privacy#OpenPGP) protocol ([RFC 4880](https://datatracker.ietf.org/doc/html/rfc4880), [RFC 9580](https://datatracker.ietf.org/doc/html/rfc9580), and [RFC 9980](https://datatracker.ietf.org/doc/html/rfc9980) post-quantum cryptography) for iOS and macOS. OpenPGP is the most widely used email encryption standard. It is defined by the OpenPGP Working Group of the Internet Engineering Task Force (IETF).
+
+Supported standards and highlights:
+- **OpenPGP v4 & v6 (RFC 9580)**: v4 and v6 keys and signatures, SEIPDv1 and SEIPDv2 AEAD (`OCB`, `GCM`, `EAX`), PKESK/SKESK v6, Argon2id S2K, and `Ed25519` / `Ed448` / `X25519`.
+- **Post-Quantum OpenPGP (RFC 9980)**: `ML-KEM-768+X25519`, `ML-KEM-1024+X448`, `ML-DSA-65+Ed25519`, `ML-DSA-87+Ed448`, and `SLH-DSA-SHAKE-128s` / `128f` / `256s`.
 
 Here is the [blog post](https://blog.krzyzanowskim.com/2014/07/31/short-story-about-openpgp-for-ios-and-os-x-objectivepgp/) story.
 
@@ -188,6 +192,41 @@ let publicKey = try key.export(keyType: .public)
 let secretKey = try key.export(keyType: .secret)
 ```
 
+Generate a post-quantum OpenPGP v6 key (`ML-DSA-65+Ed25519` primary key with an `ML-KEM-768+X25519` encryption subkey) or a v4 `Ed25519` key with an `ML-KEM-768+X25519` encryption subkey (RFC 9980):
+
+```objective-c
+NSError *error = nil;
+PGPKey *v6Key = [PGPKeyGenerator generateV6KeyWithPrimaryAlgorithm:PGPPublicKeyAlgorithmMLDSA65_Ed25519
+                                                    mlKemAlgorithm:PGPPublicKeyAlgorithmMLKEM768_X25519
+                                                            userID:@"Marcin <marcin@example.com>"
+                                                     hashAlgorithm:PGPHashSHA256
+                                                        passphrase:@"password"
+                                                             error:&error];
+
+PGPKey *v4PQCKey = [PGPKeyGenerator generateV4KeyWithMLKEMSubkeyForUserID:@"Marcin <marcin@example.com>"
+                                                           mlKemAlgorithm:PGPPublicKeyAlgorithmMLKEM768_X25519
+                                                            hashAlgorithm:PGPHashSHA256
+                                                               passphrase:@"password"
+                                                                    error:&error];
+```
+
+```swift
+let v6Key = try KeyGenerator.generateV6Key(
+    withPrimaryAlgorithm: .mldsa65_Ed25519,
+    mlKemAlgorithm: .MLKEM768_X25519,
+    userID: "Marcin <marcin@example.com>",
+    hashAlgorithm: .SHA256,
+    passphrase: "password"
+)
+
+let v4PQCKey = try KeyGenerator.generateV4KeyWithMLKEMSubkey(
+    forUserID: "Marcin <marcin@example.com>",
+    mlKemAlgorithm: .MLKEM768_X25519,
+    hashAlgorithm: .SHA256,
+    passphrase: "password"
+)
+```
+
 #### ASCII Armor
 
 ASCII armor is a binary-to-textual encoding converter. ASCII armor involves encasing encrypted messaging in ASCII so that they can be sent in a standard messaging format such as email.
@@ -221,7 +260,19 @@ When convert manually, it is important to use right `PGPArmorType` value that de
 | Public key | `PGPArmorPublicKey` | `Armor.armored(try key.export(keyType: .public), as: .publicKey)` |
 | Secret key | `PGPArmorSecretKey` | `Armor.armored(try key.export(keyType: .secret), as: .secretKey)` |
 
-For any result of encryption the type is `PGPArmorMessage`
+For any result of encryption the type is `PGPArmorMessage`.
+
+By default (`PGPArmorOptionDefault`), ASCII armor follows RFC 9580 §6.1: the optional CRC24 checksum is omitted for v6 objects (v6 keys, v6 signatures, SEIPDv2 messages) and included for v4/legacy objects. Use `PGPArmorOptions` to control checksum and header emission explicitly:
+
+```objective-c
+NSString *armored = [PGPArmor armored:encrypted
+                                   as:PGPArmorMessage
+                              options:(PGPArmorOptionOmitChecksum | PGPArmorOptionOmitHeaders)];
+```
+
+```swift
+let armored = Armor.armored(encrypted, as: .message, options: [.omitChecksum, .omitHeaders])
+```
 
 ## Changelog
 
@@ -237,7 +288,7 @@ To date the ObjectivePGP code base has undergone a complete security audit from 
 
 ### Acknowledgment
 
-This product uses software developed by the [OpenSSL](https://www.openssl.org/) Project for use in the OpenSSL Toolkit. (http://www.openssl.org/)
+This product uses software developed by the [OpenSSL](https://www.openssl.org/) Project for use in the OpenSSL Toolkit (https://www.openssl.org/). See [LICENSE-third-party.txt](./LICENSE-third-party.txt) for license details.
 
 ### Author
 
