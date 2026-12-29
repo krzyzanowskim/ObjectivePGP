@@ -61,7 +61,7 @@ static BOOL PGPIsBlankLine(NSData *data, NSRange lineRange) {
     return YES;
 }
 
-static BOOL PGPIsValidArmorKind(NSString *kind) {
+static BOOL PGPIsValidArmorKind(NSString * _Nullable kind) {
     if (!kind) {
         return NO;
     }
@@ -91,6 +91,183 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
     return YES;
 }
 
+// Lightweight header-only framing scanner so PGPArmorShouldOmitCRC24 inspects only
+// packet tags, spans, and first body bytes without copying or decompressing payloads.
+static BOOL PGPArmorScanPacketHeader(const uint8_t *bytes,
+                                     NSUInteger totalLen,
+                                     NSUInteger offset,
+                                     PGPPacketTag *tagOut,
+                                     uint8_t *firstBodyByteOut,
+                                     BOOL *hasBodyByteOut,
+                                     NSUInteger *consumedOut) {
+    if (offset >= totalLen) {
+        return NO;
+    }
+    uint8_t tagByte = bytes[offset];
+    if ((tagByte & 0x80) == 0) {
+        return NO;
+    }
+
+    NSUInteger pos = offset + 1;
+    NSUInteger firstBodyOffset = NSNotFound;
+    NSUInteger endOffset = 0;
+
+    if (tagByte & 0x40) {
+        // New-format packet header (RFC 9580 §4.2.1.2), including partial-body lengths.
+        *tagOut = (PGPPacketTag)(tagByte & 0x3F);
+        while (YES) {
+            if (pos >= totalLen) { return NO; }
+            uint8_t l = bytes[pos++];
+            NSUInteger chunkLen = 0;
+            BOOL isPartial = NO;
+            if (l < 192) {
+                chunkLen = l;
+            } else if (l < 224) {
+                if (pos >= totalLen) { return NO; }
+                chunkLen = ((NSUInteger)(l - 192) << 8) + (NSUInteger)bytes[pos++] + 192;
+            } else if (l == 255) {
+                if (pos + 4 > totalLen) { return NO; }
+                uint32_t lenBE = 0;
+                memcpy(&lenBE, bytes + pos, 4);
+                pos += 4;
+                chunkLen = CFSwapInt32BigToHost(lenBE);
+            } else {
+                isPartial = YES;
+                uint32_t shift = (uint32_t)(l & 0x1F);
+                if (shift > 30) { return NO; }
+                chunkLen = (NSUInteger)1 << shift;
+            }
+            if (chunkLen > totalLen - pos) {
+                return NO;
+            }
+            if (firstBodyOffset == NSNotFound && chunkLen > 0) {
+                firstBodyOffset = pos;
+            }
+            pos += chunkLen;
+            if (!isPartial) {
+                endOffset = pos;
+                break;
+            }
+        }
+    } else {
+        // Old-format packet header (RFC 9580 §4.2.1.1).
+        *tagOut = (PGPPacketTag)((tagByte >> 2) & 0x0F);
+        uint8_t lenType = tagByte & 0x03;
+        NSUInteger bodyLen = 0;
+        if (lenType == 0) {
+            if (pos >= totalLen) { return NO; }
+            bodyLen = bytes[pos++];
+        } else if (lenType == 1) {
+            if (pos + 2 > totalLen) { return NO; }
+            bodyLen = ((NSUInteger)bytes[pos] << 8) | (NSUInteger)bytes[pos + 1];
+            pos += 2;
+        } else if (lenType == 2) {
+            if (pos + 4 > totalLen) { return NO; }
+            uint32_t lenBE = 0;
+            memcpy(&lenBE, bytes + pos, 4);
+            pos += 4;
+            bodyLen = CFSwapInt32BigToHost(lenBE);
+        } else {
+            bodyLen = totalLen - pos;
+        }
+        if (bodyLen > totalLen - pos) {
+            return NO;
+        }
+        if (bodyLen > 0) {
+            firstBodyOffset = pos;
+        }
+        endOffset = pos + bodyLen;
+    }
+
+    *hasBodyByteOut = (firstBodyOffset != NSNotFound);
+    *firstBodyByteOut = (firstBodyOffset != NSNotFound) ? bytes[firstBodyOffset] : 0;
+    *consumedOut = endOffset - offset;
+    return *consumedOut > 0;
+}
+
+static BOOL PGPArmorShouldOmitCRC24(NSData *data, PGPArmorType type) {
+    if (!data.length || type == PGPArmorMultipartMessagePartX || type == PGPArmorMultipartMessagePartXOfY) {
+        return NO;
+    }
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger offset = 0;
+    NSUInteger packetCount = 0;
+    BOOL allV6Signatures = YES;
+    BOOL allKeysV6 = YES;
+    BOOL hasV6PrimaryKey = NO;
+    BOOL hasV6SecretKey = NO;
+    BOOL hasV6MessageSig = NO;
+    BOOL hasNonV6MessagePacket = NO;
+    PGPPacketTag lastTag = 0;
+    uint8_t lastFirstByte = 0;
+    BOOL lastHasBody = NO;
+
+    while (offset < data.length) {
+        PGPPacketTag tag = 0;
+        uint8_t firstByte = 0;
+        BOOL hasBody = NO;
+        NSUInteger consumed = 0;
+        if (!PGPArmorScanPacketHeader(bytes, data.length, offset, &tag, &firstByte, &hasBody, &consumed)) {
+            return NO;
+        }
+        offset += consumed;
+        if (tag == PGPPaddingPacketTag) {
+            continue;
+        }
+        packetCount++;
+        lastTag = tag;
+        lastFirstByte = firstByte;
+        lastHasBody = hasBody;
+
+        if (tag != PGPSignaturePacketTag || !hasBody || firstByte != 0x06) {
+            allV6Signatures = NO;
+        }
+        if (tag == PGPSignaturePacketTag || tag == PGPOnePassSignaturePacketTag) {
+            if (hasBody && firstByte == 0x06) {
+                hasV6MessageSig = YES;
+            } else {
+                hasNonV6MessagePacket = YES;
+            }
+        } else if (tag == PGPSymmetricallyEncryptedDataPacketTag ||
+                   (tag == PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag && (!hasBody || firstByte != 2))) {
+            hasNonV6MessagePacket = YES;
+        }
+        if (tag == PGPPublicKeyPacketTag || tag == PGPPublicSubkeyPacketTag ||
+            tag == PGPSecretKeyPacketTag || tag == PGPSecretSubkeyPacketTag) {
+            if (!hasBody || firstByte != 0x06) {
+                allKeysV6 = NO;
+            } else {
+                if (tag == PGPPublicKeyPacketTag || tag == PGPSecretKeyPacketTag) {
+                    hasV6PrimaryKey = YES;
+                }
+                if (tag == PGPSecretKeyPacketTag) {
+                    hasV6SecretKey = YES;
+                }
+            }
+        }
+    }
+
+    if (packetCount == 0) {
+        return NO;
+    }
+
+    switch (type) {
+        case PGPArmorSignature:
+            return allV6Signatures;
+        case PGPArmorPublicKey:
+            return allKeysV6 && hasV6PrimaryKey;
+        case PGPArmorSecretKey:
+            return allKeysV6 && hasV6SecretKey;
+        case PGPArmorMessage:
+            if (lastTag == PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag && lastHasBody && lastFirstByte == 2) {
+                return YES;
+            }
+            return hasV6MessageSig && !hasNonV6MessagePacket;
+        default:
+            return NO;
+    }
+}
+
 @implementation PGPArmor
 
 + (BOOL)isArmoredData:(NSData *)data {
@@ -110,13 +287,29 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
     return YES;
 }
 
++ (NSDictionary<NSString *, NSString *> *)defaultArmorHeaders {
+    return @{ @"Version": @"ObjectivePGP", @"Comment": @"https://objectivepgp.com", @"Charset": @"UTF-8" };
+}
+
 + (NSString *)armored:(NSData *)data as:(PGPArmorType)type {
-    return [[self class] armored:data as:type part:NSUIntegerMax of:NSUIntegerMax];
+    return [[self class] armored:data as:type part:NSUIntegerMax of:NSUIntegerMax headers:[self defaultArmorHeaders] options:PGPArmorOptionDefault];
 }
 
 + (NSString *)armored:(NSData *)data as:(PGPArmorType)type part:(NSUInteger)part of:(NSUInteger)ofParts {
-    NSMutableDictionary *headers = [@{ @"Version": @"ObjectivePGP", @"Comment": @"https://objectivepgp.com", @"Charset": @"UTF-8" } mutableCopy];
+    return [[self class] armored:data as:type part:part of:ofParts headers:[self defaultArmorHeaders] options:PGPArmorOptionDefault];
+}
 
++ (NSString *)armored:(NSData *)data as:(PGPArmorType)type options:(PGPArmorOptions)options {
+    NSDictionary<NSString *, NSString *> * _Nullable headers = (options & PGPArmorOptionOmitHeaders) ? nil : [self defaultArmorHeaders];
+    return [[self class] armored:data as:type part:NSUIntegerMax of:NSUIntegerMax headers:headers options:options];
+}
+
++ (NSString *)armored:(NSData *)data
+                   as:(PGPArmorType)type
+                 part:(NSUInteger)part
+                   of:(NSUInteger)ofParts
+              headers:(nullable NSDictionary<NSString *, NSString *> *)headers
+              options:(PGPArmorOptions)options {
     let headerString = [NSMutableString string];
     let footerString = [NSMutableString string];
     switch (type) {
@@ -145,7 +338,6 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
             [footerString appendFormat:@"-----END PGP MESSAGE, PART %@/%@-----\n", @(part), @(ofParts)];
             break;
         default:
-            NSAssert(true, @"Message type not supported");
             return @"";
     }
 
@@ -153,9 +345,22 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
     // - An Armor Header Line, appropriate for the type of data
     [armoredMessage appendString:headerString];
 
-    // - Armor Headers
-    for (NSString *key in headers.allKeys) {
-        [armoredMessage appendFormat:@"%@: %@\n", key, headers[key]];
+    // - Armor Headers (omitted when PGPArmorOptionOmitHeaders is set or headers is nil/empty)
+    if (!(options & PGPArmorOptionOmitHeaders) && headers.count > 0) {
+        NSCharacterSet *lineBreaks = [NSCharacterSet newlineCharacterSet];
+        NSCharacterSet *whitespace = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        NSArray<NSString *> *sortedKeys = [headers.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *key in sortedKeys) {
+            NSString *value = headers[key];
+            NSString *trimmedKey = [key stringByTrimmingCharactersInSet:whitespace];
+            if (trimmedKey.length == 0 || ![trimmedKey isEqualToString:key] || !value ||
+                [key rangeOfCharacterFromSet:lineBreaks].location != NSNotFound ||
+                [key rangeOfString:@":"].location != NSNotFound ||
+                [value rangeOfCharacterFromSet:lineBreaks].location != NSNotFound) {
+                continue;
+            }
+            [armoredMessage appendFormat:@"%@: %@\n", key, value];
+        }
     }
 
     // - A blank (zero-length, or containing only whitespace) line
@@ -163,141 +368,43 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
 
     // - The ASCII-Armored data
     NSString *radix64 = [data base64EncodedStringWithOptions:NSDataBase64Encoding76CharacterLineLength | NSDataBase64EncodingEndLineWithLineFeed];
-    [armoredMessage appendString:radix64];
-    [armoredMessage appendString:@"\n"];
+    if (radix64.length > 0) {
+        [armoredMessage appendString:radix64];
+        [armoredMessage appendString:@"\n"];
+    }
 
-    // - An Armor Checksum
-    UInt32 checksum = [data pgp_CRC24];
-    UInt8 c[3]; // 24 bit
-    c[0] = (UInt8)(checksum >> 16);
-    c[1] = (UInt8)(checksum >> 8);
-    c[2] = (UInt8)checksum;
+    // RFC 9580 §6.1: CRC24 MUST NOT be emitted on v6 objects;
+    // PGPArmorOptionOmitChecksum suppresses CRC24 on v4/legacy objects as well.
+    BOOL mustOmitCRC24 = PGPArmorShouldOmitCRC24(data, type);
+    BOOL shouldEmitCRC24 = !mustOmitCRC24 && !(options & PGPArmorOptionOmitChecksum);
+    if (shouldEmitCRC24) {
+        UInt32 checksum = [data pgp_CRC24];
+        UInt8 c[3];
+        c[0] = (UInt8)(checksum >> 16);
+        c[1] = (UInt8)(checksum >> 8);
+        c[2] = (UInt8)checksum;
 
-    NSData *checksumData = [NSData dataWithBytes:&c length:sizeof(c)];
-    [armoredMessage appendString:@"="];
-    [armoredMessage appendString:[checksumData base64EncodedStringWithOptions:NSDataBase64Encoding76CharacterLineLength | NSDataBase64EncodingEndLineWithLineFeed]];
-    [armoredMessage appendString:@"\n"];
+        NSData *checksumData = [NSData dataWithBytes:&c length:sizeof(c)];
+        [armoredMessage appendString:@"="];
+        [armoredMessage appendString:[checksumData base64EncodedStringWithOptions:NSDataBase64Encoding76CharacterLineLength | NSDataBase64EncodingEndLineWithLineFeed]];
+        [armoredMessage appendString:@"\n"];
+    }
 
     // - The Armor Tail, which depends on the Armor Header Line
     [armoredMessage appendString:footerString];
     return armoredMessage;
-};
-
-/// Read Checksum and strip it from the input Base64 string
-+ (nullable NSString *)readChecksum:(NSMutableString *)base64String {
-    // 1. Find checksum at the last non-empty line
-    NSString * _Nullable checksumString = nil;
-
-    let lines = [base64String componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    // 2. Find checksum line
-    let output = [[NSMutableString alloc] init];
-    for (NSString *line in [[lines reverseObjectEnumerator] allObjects]) {
-        if ([line hasPrefix:@"="]) {
-            checksumString = [line substringFromIndex:1];
-        } else {
-            // 3. re-build base64 string without checksum line
-            if ([line length] > 0) {
-                [output insertString:[NSString stringWithFormat:@"%@\n", line] atIndex:0];
-            }
-        }
-    }
-    [base64String setString:output];
-    return checksumString;
 }
 
 + (nullable NSData *)readArmored:(NSString *)string error:(NSError * __autoreleasing _Nullable *)error {
     PGPAssertClass(string, NSString);
-
-    let scanner = [[NSScanner alloc] initWithString:string];
-    scanner.charactersToBeSkipped = nil;
-    
-    NSCharacterSet *newlineSet = [NSCharacterSet newlineCharacterSet];
-    NSCharacterSet *notNewlineSet = [[NSCharacterSet newlineCharacterSet] invertedSet];
-
-    // check header line
-    NSString *headerLine = nil;
-    [scanner scanUpToCharactersFromSet:[NSCharacterSet newlineCharacterSet] intoString:&headerLine];
-    if (!PGPEqualObjects(headerLine, @"-----BEGIN PGP MESSAGE-----") &&
-        !PGPEqualObjects(headerLine, @"-----BEGIN PGP PUBLIC KEY BLOCK-----") &&
-        !PGPEqualObjects(headerLine, @"-----BEGIN PGP PRIVATE KEY BLOCK-----") &&
-        !PGPEqualObjects(headerLine, @"-----BEGIN PGP SECRET KEY BLOCK-----") && // PGP 2.x generates the header "BEGIN PGP SECRET KEY BLOCK" instead of "BEGIN PGP PRIVATE KEY BLOCK"
-        !PGPEqualObjects(headerLine, @"-----BEGIN PGP SIGNATURE-----") &&
-        ![headerLine hasPrefix:@"-----BEGIN PGP MESSAGE, PART"])
-    {
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data) {
         if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Invalid header" }];
+            *error = [self invalidArmorError:@"Invalid header"];
         }
         return nil;
     }
-
-    // consume newline
-    [scanner scanString:@"\r" intoString:nil];
-    [scanner scanString:@"\n" intoString:nil];
-
-    NSString *line = nil;
-
-    if (![scanner scanCharactersFromSet:newlineSet intoString:nil]) {
-        // Scan headers (Optional)
-        [scanner scanUpToCharactersFromSet:notNewlineSet intoString:nil];
-        while ([scanner scanCharactersFromSet:notNewlineSet intoString:&line]) {
-            // consume newline
-            [scanner scanString:@"\r" intoString:nil];
-            [scanner scanString:@"\n" intoString:nil];
-        }
-    }
-
-    // skip blank line
-    [scanner scanCharactersFromSet:newlineSet intoString:nil];
-    // consume till footer
-    [scanner scanUpToString:@"-----" intoString:&line];
-    
-    // parse checksum + base64
-    let base64String = [NSMutableString stringWithString:line];
-    NSString *checksumString = nil;
-    @autoreleasepool {
-        [base64String replaceOccurrencesOfString:@"\r\n" withString:@"\n" options:0 range:NSMakeRange(0, base64String.length)];
-        checksumString = [self readChecksum:base64String];
-        [base64String replaceOccurrencesOfString:@"\n" withString:@"" options:0 range:NSMakeRange(0, base64String.length)];
-    }
-
-    // read footer
-    BOOL footerMatchHeader = NO;
-    [scanner scanUpToCharactersFromSet:newlineSet intoString:&line];
-    // consume newline
-    [scanner scanString:@"\r" intoString:nil];
-    [scanner scanString:@"\n" intoString:nil];
-
-    if ([line isEqualToString:[NSString stringWithFormat:@"-----END %@",[headerLine substringFromIndex:11]]]) {
-        footerMatchHeader = YES;
-    }
-
-    if (!footerMatchHeader) {
-        if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Footer don't match to header" }];
-        }
-        return nil;
-    }
-
-    // binary data from base64 part
-    let binaryData = [[NSData alloc] initWithBase64EncodedString:base64String options:0];
-
-    // The checksum with its leading equal sign MAY appear on the first line after the base64 encoded data.
-    // validate checksum
-    if (checksumString) {
-        let readChecksumData = [[NSData alloc] initWithBase64EncodedString:checksumString options:0];
-
-        UInt32 calculatedCRC24 = [binaryData pgp_CRC24];
-        calculatedCRC24 = CFSwapInt32HostToBig(calculatedCRC24);
-        calculatedCRC24 = calculatedCRC24 >> 8;
-        let calculatedCRC24Data = [NSData dataWithBytes:&calculatedCRC24 length:3];
-        if (!PGPEqualObjects(calculatedCRC24Data, readChecksumData)) {
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Checksum mismatch" }];
-            }
-            return nil;
-        }
-    }
-    return binaryData;
+    return [self readArmoredData:data error:error];
 }
 
 + (NSError *)invalidArmorError:(NSString *)description {
@@ -378,20 +485,27 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
         lastLineStart--;
     }
 
-    NSData *checksum = nil;
+    // RFC 9580 §6.1: Strip optional CRC24 footer line if present, but MUST NOT reject
+    // when the CRC24 footer is missing, malformed, or disagrees with the computed sum.
+    // Preserve a wrapped pure Base64 padding tail ("=" or "==") when needed to complete a 4-char quantum.
     NSUInteger base64End = contentEnd;
     if (lastLineStart < contentEnd && bytes[lastLineStart] == '=') {
-        NSData *checksumStringData = [data subdataWithRange:NSMakeRange(lastLineStart + 1, contentEnd - lastLineStart - 1)];
-        checksum = [[NSData alloc] initWithBase64EncodedData:checksumStringData options:0];
-        if (checksum.length != 3) {
-            if (error) {
-                *error = [self invalidArmorError:@"Invalid checksum"];
+        NSUInteger lastLineLen = contentEnd - lastLineStart;
+        BOOL isPurePad = (lastLineLen == 1 || (lastLineLen == 2 && bytes[lastLineStart + 1] == '='));
+        NSUInteger priorBase64Len = 0;
+        if (isPurePad) {
+            for (NSUInteger i = bodyStart; i < lastLineStart; i++) {
+                if (bytes[i] != '\r' && bytes[i] != '\n') {
+                    priorBase64Len++;
+                }
             }
-            return nil;
         }
-        base64End = lastLineStart;
-        while (base64End > bodyStart && (bytes[base64End - 1] == '\r' || bytes[base64End - 1] == '\n')) {
-            base64End--;
+        BOOL completesBase64Quantum = isPurePad && priorBase64Len > 0 && ((priorBase64Len + lastLineLen) % 4 == 0);
+        if (!completesBase64Quantum) {
+            base64End = lastLineStart;
+            while (base64End > bodyStart && (bytes[base64End - 1] == '\r' || bytes[base64End - 1] == '\n')) {
+                base64End--;
+            }
         }
     }
 
@@ -416,18 +530,6 @@ static BOOL PGPIsValidArmorKind(NSString *kind) {
             *error = [self invalidArmorError:@"Invalid base64 data"];
         }
         return nil;
-    }
-
-    if (checksum) {
-        UInt32 calculatedCRC24 = [binaryData pgp_CRC24];
-        calculatedCRC24 = CFSwapInt32HostToBig(calculatedCRC24) >> 8;
-        NSData *calculatedCRC24Data = [NSData dataWithBytes:&calculatedCRC24 length:3];
-        if (![calculatedCRC24Data isEqualToData:checksum]) {
-            if (error) {
-                *error = [self invalidArmorError:@"Checksum mismatch"];
-            }
-            return nil;
-        }
     }
 
     if (nextOffset) {

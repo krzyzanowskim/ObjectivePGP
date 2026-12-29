@@ -98,10 +98,39 @@ NS_ASSUME_NONNULL_BEGIN
             return CC_SHA512_DIGEST_LENGTH;
         case PGPHashRIPEMD160:
             return RIPEMD160_DIGEST_LENGTH; // confirm RIPE/MD 160 value
+        case PGPHashSHA3_256:
+            return 32;
+        case PGPHashSHA3_512:
+            return 64;
         default:
             break;
     }
     return NSNotFound;
+}
+
++ (NSUInteger)v6SaltSizeOfHashAlgorithm:(PGPHashAlgorithm)hashAlgorithm {
+    switch (hashAlgorithm) {
+        case PGPHashSHA224:
+        case PGPHashSHA256:
+        case PGPHashSHA3_256:
+            return 16;
+        case PGPHashSHA384:
+            return 24;
+        case PGPHashSHA512:
+        case PGPHashSHA3_512:
+            return 32;
+        default:
+            return 0;
+    }
+}
+
++ (PGPSymmetricAlgorithm)aesAlgorithmForKeyLength:(NSUInteger)keyLength {
+    switch (keyLength) {
+        case 16: return PGPSymmetricAES128;
+        case 24: return PGPSymmetricAES192;
+        case 32: return PGPSymmetricAES256;
+        default: return PGPSymmetricPlaintext;
+    }
 }
 
 + (NSData *)randomData:(NSUInteger)length {

@@ -7,8 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		2523E0AB68BF6EDBF86C0780 /* PGPPQCSignatures.m in Sources */ = {isa = PBXBuildFile; fileRef = 192B07091148E881AF78BE9E /* PGPPQCSignatures.m */; };
 		3590CA6527A80F6100FE5542 /* PGPKeySpec.h in Headers */ = {isa = PBXBuildFile; fileRef = 3590CA6327A80F6000FE5542 /* PGPKeySpec.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		3590CA6627A80F6100FE5542 /* PGPKeySpec.m in Sources */ = {isa = PBXBuildFile; fileRef = 3590CA6427A80F6000FE5542 /* PGPKeySpec.m */; };
+		383A1178C3D49E68B20339E6 /* PGPAEAD.h in Headers */ = {isa = PBXBuildFile; fileRef = F6BC6E7742C82D16D48745E2 /* PGPAEAD.h */; settings = {ATTRIBUTES = (Private, ); }; };
+		6DA5A7CBFB70400BE9BF24A5 /* PGPCompositeKEM.m in Sources */ = {isa = PBXBuildFile; fileRef = 3D0416F14A8CC1D6459F148B /* PGPCompositeKEM.m */; };
 		75040AB21926BB35000CEA93 /* PGPTestArmor.m in Sources */ = {isa = PBXBuildFile; fileRef = 75040AB11926BB35000CEA93 /* PGPTestArmor.m */; };
 		750F52C01F5C833400DA7DE4 /* PGPMacros+Private.h in Headers */ = {isa = PBXBuildFile; fileRef = 750F52BF1F5C832500DA7DE4 /* PGPMacros+Private.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		750F893C1F0D6EF100B99726 /* PGPCryptoHash.m in Sources */ = {isa = PBXBuildFile; fileRef = 754351861ED268B400896236 /* PGPCryptoHash.m */; };
@@ -105,8 +108,6 @@
 		7537A6D21F0D739A00892829 /* PGPKey+Private.h in Headers */ = {isa = PBXBuildFile; fileRef = 75804A241EED159300AC97BF /* PGPKey+Private.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D31F0D739A00892829 /* PGPExportableProtocol.h in Headers */ = {isa = PBXBuildFile; fileRef = 752DE5BA1EEE26C200637E38 /* PGPExportableProtocol.h */; settings = {ATTRIBUTES = (Public, ); }; };
 		7537A6D41F0D739A00892829 /* PGPArmor.h in Headers */ = {isa = PBXBuildFile; fileRef = 755456BE192843E700E5526B /* PGPArmor.h */; settings = {ATTRIBUTES = (Public, ); }; };
-		A1B2C3D40100000000000003 /* PGPVerification.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000001 /* PGPVerification.h */; settings = {ATTRIBUTES = (Public, ); }; };
-		A1B2C3D40100000000000004 /* PGPVerification.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000002 /* PGPVerification.m */; };
 		7537A6D51F0D739A00892829 /* PGPPKCSEmsa.h in Headers */ = {isa = PBXBuildFile; fileRef = 7597B79A192E9C7F003ABC65 /* PGPPKCSEmsa.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D61F0D739A00892829 /* PGPPKCSEme.h in Headers */ = {isa = PBXBuildFile; fileRef = 75AE7E27194224CD004DD6A5 /* PGPPKCSEme.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		7537A6D81F0D739A00892829 /* PGPCryptoCFB.h in Headers */ = {isa = PBXBuildFile; fileRef = 751056111940A76F00653C0B /* PGPCryptoCFB.h */; settings = {ATTRIBUTES = (Private, ); }; };
@@ -160,6 +161,13 @@
 		75F74E4A1F4383F90054231C /* PGPDSA.m in Sources */ = {isa = PBXBuildFile; fileRef = 75F74E451F4382FF0054231C /* PGPDSA.m */; };
 		75FA4A4020A791F200A453EC /* PGPElgamal.h in Headers */ = {isa = PBXBuildFile; fileRef = 75FA4A3E20A791F200A453EC /* PGPElgamal.h */; settings = {ATTRIBUTES = (Private, ); }; };
 		75FA4A4120A791F200A453EC /* PGPElgamal.m in Sources */ = {isa = PBXBuildFile; fileRef = 75FA4A3F20A791F200A453EC /* PGPElgamal.m */; };
+		8BF52195B848CC8C157EC2D8 /* PGPTestRFC9980Review.m in Sources */ = {isa = PBXBuildFile; fileRef = BF46E9FB650B576A9EDCC3AB /* PGPTestRFC9980Review.m */; };
+		914961639FDD9C89C1D6B996 /* PGPPQCSignatures.h in Headers */ = {isa = PBXBuildFile; fileRef = 030D2CEE758D19E27FE616D3 /* PGPPQCSignatures.h */; settings = {ATTRIBUTES = (Private, ); }; };
+		A1B2C3D40100000000000003 /* PGPVerification.h in Headers */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000001 /* PGPVerification.h */; settings = {ATTRIBUTES = (Public, ); }; };
+		A1B2C3D40100000000000004 /* PGPVerification.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40100000000000002 /* PGPVerification.m */; };
+		D20E4379E79111927C83ABDF /* PGPAEAD.m in Sources */ = {isa = PBXBuildFile; fileRef = D13AAFBC04FC6C0975EA88C9 /* PGPAEAD.m */; };
+		E6159F0DFA5107D439F0C846 /* PGPTestRFC9980.m in Sources */ = {isa = PBXBuildFile; fileRef = CEF7E9AB9E0AF6EB5FA70730 /* PGPTestRFC9980.m */; };
+		EAC44B30BF2305DFA75DFC11 /* PGPCompositeKEM.h in Headers */ = {isa = PBXBuildFile; fileRef = A251CA45413E392F209AE256 /* PGPCompositeKEM.h */; settings = {ATTRIBUTES = (Private, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -173,8 +181,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		030D2CEE758D19E27FE616D3 /* PGPPQCSignatures.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = PGPPQCSignatures.h; sourceTree = "<group>"; };
+		192B07091148E881AF78BE9E /* PGPPQCSignatures.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PGPPQCSignatures.m; sourceTree = "<group>"; };
 		3590CA6327A80F6000FE5542 /* PGPKeySpec.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PGPKeySpec.h; sourceTree = "<group>"; };
 		3590CA6427A80F6000FE5542 /* PGPKeySpec.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPKeySpec.m; sourceTree = "<group>"; };
+		3D0416F14A8CC1D6459F148B /* PGPCompositeKEM.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PGPCompositeKEM.m; sourceTree = "<group>"; };
 		75040AB11926BB35000CEA93 /* PGPTestArmor.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PGPTestArmor.m; sourceTree = "<group>"; };
 		750676C01F005B2F00066408 /* Defaults-Testing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Defaults-Testing.xcconfig"; sourceTree = "<group>"; };
 		750EE3C21922C185009E818E /* PGPPartialKey.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PGPPartialKey.h; sourceTree = "<group>"; };
@@ -258,8 +269,6 @@
 		7547A6CE1F008437002C2145 /* libz.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libz.tbd; path = usr/lib/libz.tbd; sourceTree = SDKROOT; };
 		7547A6D01F0085E8002C2145 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS11.0.sdk/System/Library/Frameworks/Security.framework; sourceTree = DEVELOPER_DIR; };
 		755456BE192843E700E5526B /* PGPArmor.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PGPArmor.h; sourceTree = "<group>"; };
-		A1B2C3D40100000000000001 /* PGPVerification.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PGPVerification.h; sourceTree = "<group>"; };
-		A1B2C3D40100000000000002 /* PGPVerification.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPVerification.m; sourceTree = "<group>"; };
 		755456BF192843E700E5526B /* PGPArmor.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = PGPArmor.m; sourceTree = "<group>"; };
 		75572E281ED2193C00205871 /* PGPCryptoHash.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = PGPCryptoHash.h; sourceTree = "<group>"; };
 		7561B68C1F65E121001D2AD6 /* NSArray+PGPUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "NSArray+PGPUtils.h"; sourceTree = "<group>"; };
@@ -340,6 +349,13 @@
 		75F74E451F4382FF0054231C /* PGPDSA.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPDSA.m; sourceTree = "<group>"; };
 		75FA4A3E20A791F200A453EC /* PGPElgamal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PGPElgamal.h; sourceTree = "<group>"; };
 		75FA4A3F20A791F200A453EC /* PGPElgamal.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPElgamal.m; sourceTree = "<group>"; };
+		A1B2C3D40100000000000001 /* PGPVerification.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PGPVerification.h; sourceTree = "<group>"; };
+		A1B2C3D40100000000000002 /* PGPVerification.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PGPVerification.m; sourceTree = "<group>"; };
+		A251CA45413E392F209AE256 /* PGPCompositeKEM.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = PGPCompositeKEM.h; sourceTree = "<group>"; };
+		BF46E9FB650B576A9EDCC3AB /* PGPTestRFC9980Review.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PGPTestRFC9980Review.m; sourceTree = "<group>"; };
+		CEF7E9AB9E0AF6EB5FA70730 /* PGPTestRFC9980.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PGPTestRFC9980.m; sourceTree = "<group>"; };
+		D13AAFBC04FC6C0975EA88C9 /* PGPAEAD.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; path = PGPAEAD.m; sourceTree = "<group>"; };
+		F6BC6E7742C82D16D48745E2 /* PGPAEAD.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; path = PGPAEAD.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -463,6 +479,12 @@
 				75BF43E51F5076B9004334DE /* PGPKeyMaterial.m */,
 				75FA4A3E20A791F200A453EC /* PGPElgamal.h */,
 				75FA4A3F20A791F200A453EC /* PGPElgamal.m */,
+				A251CA45413E392F209AE256 /* PGPCompositeKEM.h */,
+				3D0416F14A8CC1D6459F148B /* PGPCompositeKEM.m */,
+				030D2CEE758D19E27FE616D3 /* PGPPQCSignatures.h */,
+				192B07091148E881AF78BE9E /* PGPPQCSignatures.m */,
+				F6BC6E7742C82D16D48745E2 /* PGPAEAD.h */,
+				D13AAFBC04FC6C0975EA88C9 /* PGPAEAD.m */,
 			);
 			path = CryptoBox;
 			sourceTree = "<group>";
@@ -594,6 +616,8 @@
 				75AB35081F881E3F00A1CDD6 /* PGPTestUtils.h */,
 				75AB35091F881E3F00A1CDD6 /* PGPTestUtils.m */,
 				756299CF1914DE1A00C5AD3B /* Supporting Files */,
+				CEF7E9AB9E0AF6EB5FA70730 /* PGPTestRFC9980.m */,
+				BF46E9FB650B576A9EDCC3AB /* PGPTestRFC9980Review.m */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -714,6 +738,9 @@
 				7537A6B51F0D739A00892829 /* PGPBigNum+Private.h in Headers */,
 				75E9AD0F1F7FF10100B0559B /* PGPPartialKey+Private.h in Headers */,
 				757183BA1F9A7D56004D7DF1 /* PGPSignatureSubpacketEmbeddedSignature.h in Headers */,
+				EAC44B30BF2305DFA75DFC11 /* PGPCompositeKEM.h in Headers */,
+				914961639FDD9C89C1D6B996 /* PGPPQCSignatures.h in Headers */,
+				383A1178C3D49E68B20339E6 /* PGPAEAD.h in Headers */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -897,6 +924,9 @@
 				757B54CC1FE5B68300E974CB /* PGPKeyring.m in Sources */,
 				75D1E2661FCB823500D55F60 /* PGPUserAttributeImageSubpacket.m in Sources */,
 				750F89631F0D6EF100B99726 /* PGPCryptoCFB.m in Sources */,
+				6DA5A7CBFB70400BE9BF24A5 /* PGPCompositeKEM.m in Sources */,
+				2523E0AB68BF6EDBF86C0780 /* PGPPQCSignatures.m in Sources */,
+				D20E4379E79111927C83ABDF /* PGPAEAD.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -909,6 +939,8 @@
 				756299D51914DE1A00C5AD3B /* PGPTests.m in Sources */,
 				75AB350A1F881E3F00A1CDD6 /* PGPTestUtils.m in Sources */,
 				7563357D1925936900414CCC /* PGPTestKeyringSecureEncrypted.m in Sources */,
+				E6159F0DFA5107D439F0C846 /* PGPTestRFC9980.m in Sources */,
+				8BF52195B848CC8C157EC2D8 /* PGPTestRFC9980Review.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

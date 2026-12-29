@@ -81,6 +81,12 @@ NS_ASSUME_NONNULL_BEGIN
  *  @return Fingerprint data
  */
 - (PGPFingerprint *)fingerprint {
+    if (self.version == 0x06) {
+        NSData *hashInput = [self exportV6KeyHashData];
+        NSData *body = [hashInput subdataWithRange:NSMakeRange(5, hashInput.length - 5)];
+        NSData *digest = [hashInput pgp_HashedWithAlgorithm:PGPHashSHA256];
+        return [[PGPFingerprint alloc] initWithVersion:6 hashedData:digest keyData:body];
+    }
     return [[PGPFingerprint alloc] initWithData:[self exportKeyPacketOldStyle]];
 }
 
@@ -96,25 +102,265 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmECDSA:
         case PGPPublicKeyAlgorithmEdDSA:
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
             return YES;
-        case PGPPublicKeyAlgorithmPrivate1:
-        case PGPPublicKeyAlgorithmPrivate2:
-        case PGPPublicKeyAlgorithmPrivate3:
-        case PGPPublicKeyAlgorithmPrivate4:
-        case PGPPublicKeyAlgorithmPrivate5:
-        case PGPPublicKeyAlgorithmPrivate6:
-        case PGPPublicKeyAlgorithmPrivate7:
-        case PGPPublicKeyAlgorithmPrivate8:
-        case PGPPublicKeyAlgorithmPrivate9:
-        case PGPPublicKeyAlgorithmPrivate10:
-        case PGPPublicKeyAlgorithmPrivate11:
+        default:
             return NO;
     }
+}
 
-    return NO;
++ (NSUInteger)fixedPublicKeyLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg {
+    switch (alg) {
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmEd25519:
+            return 32;
+        case PGPPublicKeyAlgorithmX448:
+            return 56;
+        case PGPPublicKeyAlgorithmEd448:
+            return 57;
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+            return 1984;
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+            return 2649;
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+            return 32;
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+            return 64;
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+            return 1216;
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
+            return 1624;
+        default:
+            return 0;
+    }
+}
+
++ (NSUInteger)fixedSecretKeyLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg {
+    switch (alg) {
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmEd25519:
+            return 32;
+        case PGPPublicKeyAlgorithmX448:
+            return 56;
+        case PGPPublicKeyAlgorithmEd448:
+            return 57;
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+            return 64;
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+            return 89;
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+            return 64;
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+            return 128;
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+            return 96;
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
+            return 120;
+        default:
+            return 0;
+    }
+}
+
+- (NSData *)keyHashDataForSignatureVersion:(UInt8)signatureVersion {
+    return signatureVersion == 0x06 ? [self exportV6KeyHashData] : [self exportKeyPacketOldStyle];
+}
+
+- (NSData *)exportV6KeyHashData {
+    NSData *body = [self buildKeyBodyDataAndForceV4:NO];
+    NSMutableData *out = [NSMutableData dataWithCapacity:5 + body.length];
+    uint8_t marker = 0x9B;
+    [out appendBytes:&marker length:1];
+    uint32_t lenBE = CFSwapInt32HostToBig((uint32_t)body.length);
+    [out appendBytes:&lenBE length:4];
+    [out appendData:body];
+    return out;
 }
 
 #pragma mark - Parse data
+
+- (BOOL)validateAlgorithmForPacketVersion:(NSError * __autoreleasing _Nullable *)error {
+    if (self.version == 0x06) {
+        BOOL isForbiddenV6Legacy = (_publicKeyAlgorithm == PGPPublicKeyAlgorithmRSAEncryptOnly ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmRSASignOnly ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmElgamal ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmDSA ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmElgamalEncryptorSign ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmDiffieHellman ||
+                                    _publicKeyAlgorithm == PGPPublicKeyAlgorithmEdDSA);
+        if (isForbiddenV6Legacy) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Deprecated or legacy public key algorithm is forbidden in v6 key packets (RFC 9580)"}];
+            }
+            return NO;
+        }
+    }
+    BOOL isV6OnlyPQCAlg = (_publicKeyAlgorithm == PGPPublicKeyAlgorithmMLDSA65_Ed25519 ||
+                           _publicKeyAlgorithm == PGPPublicKeyAlgorithmMLDSA87_Ed448 ||
+                           _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA128s ||
+                           _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA128f ||
+                           _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA256s ||
+                           _publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM1024_X448);
+    if (isV6OnlyPQCAlg && self.version != 0x06) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"PQC algorithm ID requires a v6 key packet (RFC 9980)"}];
+        }
+        return NO;
+    }
+    if (_publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM768_X25519 && self.version != 0x06) {
+        BOOL subkeyTag = (self.tag == PGPPublicSubkeyPacketTag || self.tag == PGPSecretSubkeyPacketTag);
+        if (self.version != 0x04 || !subkeyTag) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"ML-KEM-768 in v4 is allowed only on v4 subkey packets (RFC 9980 §3.5)"}];
+            }
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (BOOL)parseV6RSAKeyMaterial:(NSData *)keyMat error:(NSError * __autoreleasing _Nullable *)error {
+    const uint8_t *kb = (const uint8_t *)keyMat.bytes;
+    if (keyMat.length < 4) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 RSA modulus MPI"}]; }
+        return NO;
+    }
+    uint16_t nBitsBE = 0;
+    memcpy(&nBitsBE, kb, 2);
+    NSUInteger offE = 2 + (CFSwapInt16BigToHost(nBitsBE) + 7) / 8;
+    if (offE + 2 > keyMat.length) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 RSA modulus MPI"}]; }
+        return NO;
+    }
+    uint16_t eBitsBE = 0;
+    memcpy(&eBitsBE, kb + offE, 2);
+    NSUInteger eLen = (CFSwapInt16BigToHost(eBitsBE) + 7) / 8;
+    if (offE + 2 + eLen != keyMat.length) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 RSA exponent MPI"}]; }
+        return NO;
+    }
+    PGPMPI *mpiN = [[PGPMPI alloc] initWithMPIData:keyMat identifier:PGPMPIdentifierN atPosition:0];
+    PGPMPI *mpiE = [[PGPMPI alloc] initWithMPIData:keyMat identifier:PGPMPIdentifierE atPosition:offE];
+    self.rawPublicKeyData = keyMat;
+    self.publicMPIs = @[mpiN, mpiE];
+    return YES;
+}
+
+- (BOOL)parseV6ECDHKeyMaterial:(NSData *)keyMat error:(NSError * __autoreleasing _Nullable *)error {
+    const uint8_t *km = (const uint8_t *)keyMat.bytes;
+    if (keyMat.length < 1) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Empty v6 ECDH public key material"}]; }
+        return NO;
+    }
+    UInt8 oidSize = km[0];
+    if (oidSize == 0 || oidSize == 0xFF || (NSUInteger)oidSize + 3 > keyMat.length) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 ECDH curve OID length"}]; }
+        return NO;
+    }
+    PGPCurveOID *coid = [[PGPCurveOID alloc] initWithIdentifierData:[keyMat subdataWithRange:NSMakeRange(1, oidSize)]];
+    if (!coid || coid.curveKind == PGPCurve25519 || coid.curveKind == PGPCurveEd25519) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Curve25519Legacy/Ed25519Legacy OID is forbidden in v6 ECDH keys (RFC 9580 §5.5.5.6.1.1)"}]; }
+        return NO;
+    }
+    NSUInteger mpiPos = 1 + oidSize;
+    uint16_t qBitsBE = 0;
+    memcpy(&qBitsBE, km + mpiPos, 2);
+    NSUInteger afterQ = mpiPos + 2 + (CFSwapInt16BigToHost(qBitsBE) + 7) / 8;
+    if (!coid || afterQ > keyMat.length || keyMat.length - afterQ < 4) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 ECDH public point MPI"}]; }
+        return NO;
+    }
+    uint8_t kdfLen = km[afterQ];
+    if (kdfLen != 3 || afterQ + 1 + kdfLen != keyMat.length || km[afterQ + 1] != 0x01) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 ECDH KDF parameters"}]; }
+        return NO;
+    }
+    self.curveOID = coid;
+    self.publicMPIs = @[[[PGPMPI alloc] initWithMPIData:keyMat identifier:PGPMPIdentifierQ atPosition:mpiPos]];
+    self.curveKDFParameters = [[PGPCurveKDFParameters alloc] initWithHashAlgorithm:(PGPHashAlgorithm)km[afterQ + 2] symmetricAlgorithm:(PGPSymmetricAlgorithm)km[afterQ + 3]];
+    self.rawPublicKeyData = keyMat;
+    return YES;
+}
+
+- (BOOL)parseV6ECDSAKeyMaterial:(NSData *)keyMat error:(NSError * __autoreleasing _Nullable *)error {
+    const uint8_t *km = (const uint8_t *)keyMat.bytes;
+    if (keyMat.length < 4) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Empty v6 ECDSA public key material"}]; }
+        return NO;
+    }
+    UInt8 oidSize = km[0];
+    if (oidSize == 0 || oidSize == 0xFF || (NSUInteger)oidSize + 3 > keyMat.length) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 ECDSA curve OID length"}]; }
+        return NO;
+    }
+    PGPCurveOID *coid = [[PGPCurveOID alloc] initWithIdentifierData:[keyMat subdataWithRange:NSMakeRange(1, oidSize)]];
+    if (!coid || coid.curveKind == PGPCurve25519 || coid.curveKind == PGPCurveEd25519) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Legacy Curve25519/Ed25519 OID is forbidden in v6 ECDSA keys (RFC 9580 §5.5.5.3)"}]; }
+        return NO;
+    }
+    NSUInteger mpiPos = 1 + oidSize;
+    uint16_t qBitsBE = 0;
+    memcpy(&qBitsBE, km + mpiPos, 2);
+    NSUInteger afterQ = mpiPos + 2 + (CFSwapInt16BigToHost(qBitsBE) + 7) / 8;
+    if (afterQ != keyMat.length) {
+        if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 ECDSA public point MPI length"}]; }
+        return NO;
+    }
+    self.curveOID = coid;
+    self.publicMPIs = @[[[PGPMPI alloc] initWithMPIData:keyMat identifier:PGPMPIdentifierQ atPosition:mpiPos]];
+    self.curveKDFParameters = nil;
+    self.rawPublicKeyData = keyMat;
+    return YES;
+}
+
+- (NSUInteger)parseV6KeyMaterial:(NSData *)packetBody fromPosition:(NSUInteger)position fixedLength:(NSUInteger)fixedPubLen error:(NSError * __autoreleasing _Nullable *)error {
+    if (position + 4 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v6 key material length"}];
+        }
+        return packetBody.length;
+    }
+    uint32_t countBE = 0;
+    memcpy(&countBE, (const uint8_t *)packetBody.bytes + position, 4);
+    NSUInteger pubCount = CFSwapInt32BigToHost(countBE);
+    position += 4;
+    BOOL isPublicOnlyPacket = (self.tag == PGPPublicKeyPacketTag || self.tag == PGPPublicSubkeyPacketTag);
+    if (position + pubCount > packetBody.length ||
+        (isPublicOnlyPacket && position + pubCount != packetBody.length) ||
+        (fixedPubLen > 0 && pubCount != fixedPubLen)) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 public key material length"}];
+        }
+        return packetBody.length;
+    }
+
+    NSData *keyMat = [packetBody subdataWithRange:NSMakeRange(position, pubCount)];
+    if (fixedPubLen == 0 && self.publicKeyAlgorithm == PGPPublicKeyAlgorithmRSA) {
+        return [self parseV6RSAKeyMaterial:keyMat error:error] ? (position + pubCount) : packetBody.length;
+    }
+    if (self.publicKeyAlgorithm == PGPPublicKeyAlgorithmECDH) {
+        return [self parseV6ECDHKeyMaterial:keyMat error:error] ? (position + pubCount) : packetBody.length;
+    }
+    if (self.publicKeyAlgorithm == PGPPublicKeyAlgorithmECDSA) {
+        return [self parseV6ECDSAKeyMaterial:keyMat error:error] ? (position + pubCount) : packetBody.length;
+    }
+    self.rawPublicKeyData = keyMat;
+    self.publicMPIs = @[];
+    self.curveOID = nil;
+    self.curveKDFParameters = nil;
+    return position + pubCount;
+}
 
 /**
  *  5.5.2.  Public-Key Packet Formats
@@ -123,32 +369,74 @@ NS_ASSUME_NONNULL_BEGIN
  */
 - (NSUInteger)parsePacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
     NSUInteger position = [super parsePacketBody:packetBody error:error];
-
-    // A one-octet version number (2,3,4).
-    [packetBody getBytes:&_version range:(NSRange){position, 1}];
-    position = position + 1;
-
-    NSAssert(self.version >= 3, @"Too old packet version");
-
-    // A four-octet number denoting the time that the key was created.
-    UInt32 timestamp = 0;
-    [packetBody getBytes:&timestamp range:(NSRange){position, 4}];
-    timestamp = CFSwapInt32BigToHost(timestamp);
-    self.createDate = [NSDate dateWithTimeIntervalSince1970:timestamp];
-    position = position + 4;
-
-    // V3 keys are deprecated; an implementation MUST NOT generate a V3 key, but MAY accept it.
-    if (self.version == 0x03) {
-        //  A two-octet number denoting the time in days that this key is
-        //  valid.  If this number is zero, then it does not expire.
-        [packetBody getBytes:&_V3validityPeriod range:(NSRange){position, 2}];
-        _V3validityPeriod = CFSwapInt16BigToHost(_V3validityPeriod);
-        position = position + 2;
+    if (position + 6 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated public key packet"}];
+        }
+        return packetBody.length;
     }
 
-    // A one-octet number denoting the public-key algorithm of this key.
+    [packetBody getBytes:&_version range:(NSRange){position, 1}];
+    self.version = _version;
+    position += 1;
+
+    if (self.version != 0x03 && self.version != 0x04 && self.version != 0x06) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Unsupported public key packet version"}];
+        }
+        return packetBody.length;
+    }
+
+    UInt32 timestamp = 0;
+    [packetBody getBytes:&timestamp range:(NSRange){position, 4}];
+    self.createDate = [NSDate dateWithTimeIntervalSince1970:CFSwapInt32BigToHost(timestamp)];
+    position += 4;
+
+    if (self.version == 0x03) {
+        if (position + 3 > packetBody.length) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v3 key"}];
+            }
+            return packetBody.length;
+        }
+        [packetBody getBytes:&_V3validityPeriod range:(NSRange){position, 2}];
+        _V3validityPeriod = CFSwapInt16BigToHost(_V3validityPeriod);
+        position += 2;
+    }
+
     [packetBody getBytes:&_publicKeyAlgorithm range:(NSRange){position, 1}];
-    position = position + 1;
+    position += 1;
+
+    if (![self validateAlgorithmForPacketVersion:error]) {
+        return packetBody.length;
+    }
+
+    NSUInteger fixedPubLen = [self.class fixedPublicKeyLengthForAlgorithm:_publicKeyAlgorithm];
+    if (self.version == 0x06) {
+        return [self parseV6KeyMaterial:packetBody fromPosition:position fixedLength:fixedPubLen error:error];
+    }
+
+    if (fixedPubLen > 0) {
+        if (self.version == 0x03) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Fixed-length key algorithm not allowed on v3 key packet"}];
+            }
+            return packetBody.length;
+        }
+        BOOL isPublicOnlyPacket = (self.tag == PGPPublicKeyPacketTag || self.tag == PGPPublicSubkeyPacketTag);
+        if (position + fixedPubLen > packetBody.length ||
+            (isPublicOnlyPacket && position + fixedPubLen != packetBody.length)) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid raw public key material length"}];
+            }
+            return packetBody.length;
+        }
+        self.rawPublicKeyData = [packetBody subdataWithRange:NSMakeRange(position, fixedPubLen)];
+        self.publicMPIs = @[];
+        self.curveOID = nil;
+        self.curveKDFParameters = nil;
+        return position + fixedPubLen;
+    }
 
     // A series of multiprecision integers comprising the key material.
     switch (self.publicKeyAlgorithm) {
@@ -277,6 +565,17 @@ NS_ASSUME_NONNULL_BEGIN
             }
         } break;
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -303,6 +602,21 @@ NS_ASSUME_NONNULL_BEGIN
  *  @return public key data starting with version octet
  */
 - (NSData *)buildKeyBodyDataAndForceV4:(BOOL)forceV4 {
+    if (self.rawPublicKeyData != nil) {
+        NSMutableData *rawData = [NSMutableData dataWithCapacity:self.rawPublicKeyData.length + 12];
+        UInt8 ver = self.version == 0x03 ? 0x04 : self.version;
+        [rawData appendBytes:&ver length:1];
+        UInt32 tsBE = CFSwapInt32HostToBig((UInt32)[self.createDate timeIntervalSince1970]);
+        [rawData appendBytes:&tsBE length:4];
+        UInt8 alg = (UInt8)_publicKeyAlgorithm;
+        [rawData appendBytes:&alg length:1];
+        if (ver == 0x06) {
+            uint32_t countBE = CFSwapInt32HostToBig((uint32_t)self.rawPublicKeyData.length);
+            [rawData appendBytes:&countBE length:4];
+        }
+        [rawData appendData:self.rawPublicKeyData];
+        return rawData;
+    }
     let data = [NSMutableData dataWithCapacity:128];
     [data appendBytes:&_version length:1];
 
@@ -319,23 +633,29 @@ NS_ASSUME_NONNULL_BEGIN
 
     [data appendBytes:&_publicKeyAlgorithm length:1];
 
-    // Curve OID
+    NSMutableData *keyMaterial = [NSMutableData data];
     if (self.publicKeyAlgorithm == PGPPublicKeyAlgorithmECDSA ||
         self.publicKeyAlgorithm == PGPPublicKeyAlgorithmEdDSA ||
         self.publicKeyAlgorithm == PGPPublicKeyAlgorithmECDH)
     {
-        [data pgp_appendData:[self.curveOID export:nil]];
+        [keyMaterial pgp_appendData:[self.curveOID export:nil]];
     }
 
     // publicMPI is always available, no need to decrypt
     for (PGPMPI *mpi in self.publicMPIs) {
         let exportMPI = [mpi exportMPI];
-        [data pgp_appendData:exportMPI];
+        [keyMaterial pgp_appendData:exportMPI];
     }
 
     if (self.curveKDFParameters) {
-        [data pgp_appendData:[self.curveKDFParameters export:nil]];
+        [keyMaterial pgp_appendData:[self.curveKDFParameters export:nil]];
     }
+
+    if (self.version == 0x06) {
+        uint32_t countBE = CFSwapInt32HostToBig((uint32_t)keyMaterial.length);
+        [data appendBytes:&countBE length:4];
+    }
+    [data appendData:keyMaterial];
 
     return data;
 }
@@ -402,6 +722,17 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmElgamalEncryptorSign:
         case PGPPublicKeyAlgorithmDiffieHellman:
         case PGPPublicKeyAlgorithmEdDSA:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -434,10 +765,13 @@ NS_ASSUME_NONNULL_BEGIN
            self.publicKeyAlgorithm == packet.publicKeyAlgorithm &&
            self.V3validityPeriod == packet.V3validityPeriod &&
            PGPEqualObjects(self.createDate, packet.createDate) &&
-           PGPEqualObjects(self.publicMPIs, packet.publicMPIs);
+           PGPEqualObjects(self.publicMPIs, packet.publicMPIs) &&
+           PGPEqualObjects(self.rawPublicKeyData, packet.rawPublicKeyData) &&
+           PGPEqualObjects(self.curveOID, packet.curveOID) &&
+           PGPEqualObjects(self.curveKDFParameters, packet.curveKDFParameters);
 }
 
-- (NSUInteger)hash {
+- (NSUInteger)hash __attribute__((no_sanitize("unsigned-integer-overflow"))) {
     NSUInteger prime = 31;
     NSUInteger result = [super hash];
     result = prime * result + self.version;
@@ -445,6 +779,9 @@ NS_ASSUME_NONNULL_BEGIN
     result = prime * result + self.V3validityPeriod;
     result = prime * result + self.createDate.hash;
     result = prime * result + self.publicMPIs.hash;
+    result = prime * result + self.rawPublicKeyData.hash;
+    result = prime * result + self.curveOID.hash;
+    result = prime * result + self.curveKDFParameters.hash;
     return result;
 }
 
@@ -460,7 +797,8 @@ NS_ASSUME_NONNULL_BEGIN
     duplicate.publicKeyAlgorithm = self.publicKeyAlgorithm;
     duplicate.V3validityPeriod = self.V3validityPeriod;
     duplicate.createDate = self.createDate;
-    duplicate.publicMPIs = [[NSArray alloc] initWithArray:self.publicMPIs copyItems:YES];
+    duplicate.publicMPIs = [[NSArray alloc] initWithArray:self.publicMPIs ?: @[] copyItems:YES];
+    duplicate.rawPublicKeyData = self.rawPublicKeyData;
     duplicate.curveOID = self.curveOID;
     duplicate.curveKDFParameters = self.curveKDFParameters;
     return duplicate;

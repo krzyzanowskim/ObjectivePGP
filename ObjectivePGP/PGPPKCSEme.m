@@ -15,7 +15,7 @@
 @implementation PGPPKCSEme
 
 + (NSData *)encodeMessage:(NSData *)m keyModulusLength:(NSUInteger)k error:(NSError * __autoreleasing *)error {
-    if (m.length > k - 11) {
+    if (k < 11 || m.length > k - 11) {
         if (error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"Message to long" }];
         }
@@ -43,23 +43,28 @@
 }
 
 + (NSData *)decodeMessage:(NSData *)m error:(NSError * __autoreleasing *)error {
-    NSUInteger position = 0;
-    UInt8 emPrefix[2];
-    [m getBytes:&emPrefix range:(NSRange){position, sizeof(emPrefix)}];
-    position = position + sizeof(emPrefix);
+    if (!m || m.length < 3) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EME-PKCS1-v1_5 encoded message length" }];
+        }
+        return nil;
+    }
+    const uint8_t *bytes = (const uint8_t *)m.bytes;
+    NSUInteger position = 2;
 
-    // read until 0x00
-    NSUInteger *psLength = 0;
-    Byte b = 0;
-    do {
-        [m getBytes:&b range:(NSRange){position, 1}];
-        position = position + 1;
-        psLength = psLength + 1;
-    } while (b != 0x00 && position < (m.length - 1));
-
-    // last read is separator 0x00, so current position at start of M
-    let emData = [m subdataWithRange:(NSRange){position, m.length - position}];
-    return emData;
+    // Scan PS until separator octet 0x00.
+    while (position < m.length && bytes[position] != 0x00) {
+        position++;
+    }
+    if (position >= m.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Missing EME-PKCS1-v1_5 separator byte" }];
+        }
+        return nil;
+    }
+    // Skip separator 0x00; position is now at start of M.
+    position++;
+    return [m subdataWithRange:NSMakeRange(position, m.length - position)];
 }
 
 @end

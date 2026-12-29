@@ -61,10 +61,6 @@ NS_ASSUME_NONNULL_BEGIN
                             syncCFB:(BOOL)syncCFB // weird OpenPGP CFB
                             decrypt:(BOOL)decrypt
 {
-    NSAssert(sessionKeyData.length > 0, @"Missing session key");
-    NSAssert(encryptedData.length > 0, @"Missing data");
-    NSAssert(ivData.length > 0, @"Missing IV");
-
     if (ivData.length == 0 || sessionKeyData.length == 0 || encryptedData.length == 0) {
         PGPLogDebug(@"Invalid input to encrypt/decrypt.");
         return nil;
@@ -72,8 +68,10 @@ NS_ASSUME_NONNULL_BEGIN
 
     NSUInteger keySize = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:symmetricAlgorithm];
     NSUInteger blockSize = [PGPCryptoUtils blockSizeOfSymmetricAlhorithm:symmetricAlgorithm];
-    NSAssert(keySize <= 32, @"Invalid key size");
-    NSAssert(sessionKeyData.length >= keySize, @"Invalid session key.");
+    if (keySize == NSNotFound || blockSize == NSNotFound || keySize > 32 || sessionKeyData.length < keySize || ivData.length < blockSize) {
+        PGPLogDebug(@"Invalid cipher parameters to encrypt/decrypt.");
+        return nil;
+    }
 
     let ivDataBytes = (uint8_t *)[NSMutableData dataWithData:ivData].mutableBytes;
     let encryptedBytes = (const uint8_t *)encryptedData.bytes;
@@ -242,6 +240,9 @@ NS_ASSUME_NONNULL_BEGIN
  */
 + (nullable NSData *)openPGP_CFB_decrypt:(NSData *)data blockSize:(NSUInteger)blockSize iv:(NSData *)ivData cipherEncrypt:(nullable NSData * _Nullable(^NS_NOESCAPE)(NSData *data))cipherEncrypt {
     let BS = blockSize;
+    if (BS < 2 || data.length < BS + 2 || ivData.length < BS) {
+        return nil;
+    }
     // 1. The feedback register (FR) is set to the IV, which is all zeros.
     var FR = [NSData dataWithData:ivData];
     // 2.  FR is encrypted to produce FRE (FR Encrypted). This is the encryption of an all-zero value.

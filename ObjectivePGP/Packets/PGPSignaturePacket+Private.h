@@ -24,6 +24,25 @@ PGP_EMPTY_INIT_UNAVAILABLE
 - (nullable NSData *)buildFullSignatureBodyData;
 - (nullable PGPMPI *)signatureMPI:(NSString *)identifier;
 
+@property (nonatomic, copy, nullable) NSData *rawSignatureData;
+@property (nonatomic, copy, nullable) NSData *saltData;
+
+
++ (NSUInteger)fixedSignatureLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg;
+- (nullable NSData *)computePGCDigestForDataToSign:(NSData *)dataToSign;
+- (nullable NSData *)buildPGCDataToSignForType:(PGPSignatureType)type inputData:(nullable NSData *)inputData primaryKeyPacket:(nullable PGPPublicKeyPacket *)primaryKeyPacket subKeyPacket:(nullable PGPPublicKeyPacket *)subKeyPacket userID:(nullable NSString *)userID error:(NSError * __autoreleasing _Nullable * _Nullable)error;
+- (BOOL)isValidPQCSubkeyBindingHash;
+- (nullable NSData *)v6HashedIssuerFingerprint;
+- (BOOL)verifyKeyBindingSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket subKeyPacket:(PGPPublicKeyPacket *)subKeyPacket;
+- (BOOL)verifySubkeyRevocationSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket subKeyPacket:(PGPPublicKeyPacket *)subKeyPacket;
+- (BOOL)verifyPrimaryKeyRevocationSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket;
+- (BOOL)verifyDirectKeySignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket;
+- (BOOL)verifyUserIDCertificationWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket userID:(NSString *)userID;
+- (BOOL)hasValidEmbeddedPrimaryKeyBindingForSubKeyPacket:(PGPPublicKeyPacket *)subPk primaryPacket:(PGPPublicKeyPacket *)pubPrimary;
+- (NSData *)buildSignedPart:(NSArray *)hashedSubpackets;
+- (nullable NSData *)calculateTrailerFor:(NSData *)signedPartData;
++ (NSData *)buildSubpacketsCollectionData:(NSArray *)subpacketsCollection;
+
 @end
 
 

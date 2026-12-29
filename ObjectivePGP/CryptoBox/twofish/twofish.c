@@ -476,7 +476,13 @@ typedef Twofish_UInt32  UInt32;
  * Somewhere, someday, this is going to save somebody a lot of time,
  * because misbehaving macros are hard to debug.
  */
-static void test_platform(void)
+#if defined(__clang__)
+#define TWOFISH_NO_UNSIGNED_UBSAN __attribute__((no_sanitize("unsigned-integer-overflow", "shift", "unsigned-shift-base")))
+#else
+#define TWOFISH_NO_UNSIGNED_UBSAN
+#endif
+
+static void TWOFISH_NO_UNSIGNED_UBSAN test_platform(void)
     {
     /* Buffer with test values. */
     Byte buf[] = {0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0};
@@ -1288,7 +1294,7 @@ static unsigned int rs_poly_div_const[] = {0, 0xa6 };
  * xkey     Pointer to an Twofish_key structure that will be filled 
  *             with the internal form of the cipher key.
  */
-void Twofish_prepare_key( Byte key[], int key_len, Twofish_key * xkey )
+void TWOFISH_NO_UNSIGNED_UBSAN Twofish_prepare_key( Byte key[], int key_len, Twofish_key * xkey )
     {
     /* We use a single array to store all key material in, 
      * to simplify the wiping of the key material at the end.
@@ -1639,7 +1645,7 @@ void Twofish_prepare_key( Byte key[], int key_len, Twofish_key * xkey )
  * p            16 bytes of plaintext
  * c            16 bytes in which to store the ciphertext
  */
-void Twofish_encrypt(Twofish_key * const xkey, Byte p[16], Byte c[16])
+void TWOFISH_NO_UNSIGNED_UBSAN Twofish_encrypt(Twofish_key * const xkey, Byte p[16], Byte c[16])
     {
     UInt32 A,B,C,D,T0,T1;       /* Working variables */
 
@@ -1662,7 +1668,7 @@ void Twofish_encrypt(Twofish_key * const xkey, Byte p[16], Byte c[16])
  * p            16 bytes of plaintext
  * c            16 bytes in which to store the ciphertext
  */
-void Twofish_decrypt(Twofish_key * const xkey, Byte c[16], Byte p[16])
+void TWOFISH_NO_UNSIGNED_UBSAN Twofish_decrypt(Twofish_key * const xkey, Byte c[16], Byte p[16])
     {
     UInt32 A,B,C,D,T0,T1;       /* Working variables */
 

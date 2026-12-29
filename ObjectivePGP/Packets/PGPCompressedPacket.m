@@ -40,6 +40,12 @@ NS_ASSUME_NONNULL_BEGIN
     NSUInteger position = [super parsePacketBody:packetBody error:error];
 
     // - One octet that gives the algorithm used to compress the packet.
+    if (packetBody.length < 1) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Missing compression algorithm octet" }];
+        }
+        return packetBody.length;
+    }
     [packetBody getBytes:&_compressionType length:sizeof(_compressionType)];
     position = position + 1;
 
@@ -48,6 +54,9 @@ NS_ASSUME_NONNULL_BEGIN
     position = position + compressedData.length;
 
     switch (self.compressionType) {
+        case PGPCompressionUncompressed:
+            self.decompressedData = compressedData;
+            break;
         case PGPCompressionZIP:
             self.decompressedData = [compressedData zipDecompressed:error];
             break;
@@ -65,10 +74,18 @@ NS_ASSUME_NONNULL_BEGIN
             break;
     }
 
+    if (!self.decompressedData) {
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Decompression failed" }];
+        }
+    }
+
     return position;
 }
 
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
+    NSError *localError = nil;
+    NSData *result = nil;
     @autoreleasepool {
         let bodyData = [NSMutableData data];
 
@@ -78,33 +95,39 @@ NS_ASSUME_NONNULL_BEGIN
         // - Compressed data, which makes up the remainder of the packet.
         NSData * _Nullable compressedData = nil;
         switch (self.compressionType) {
+            case PGPCompressionUncompressed:
+                compressedData = self.decompressedData;
+                break;
             case PGPCompressionZIP:
-                compressedData = [self.decompressedData zipCompressed:error];
+                compressedData = [self.decompressedData zipCompressed:&localError];
                 break;
             case PGPCompressionZLIB:
-                compressedData = [self.decompressedData zlibCompressed:error];
+                compressedData = [self.decompressedData zlibCompressed:&localError];
                 break;
             case PGPCompressionBZIP2:
-                compressedData = [self.decompressedData bzip2Compressed:error];
+                compressedData = [self.decompressedData bzip2Compressed:&localError];
                 break;
             default:
-                if (error) {
-                    *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"This type of compression is not supported" }];
-                }
-                return nil;
+                localError = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"This type of compression is not supported" }];
                 break;
         }
 
-        if (error && *error) {
-            PGPLogDebug(@"Compression failed: %@", (*error).localizedDescription);
-            return nil;
+        if (!compressedData || localError) {
+            if (!localError) {
+                localError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing compressed packet data" }];
+            }
+            PGPLogDebug(@"Compression failed: %@", localError.localizedDescription);
+        } else {
+            [bodyData pgp_appendData:compressedData];
+            result = [PGPPacket buildPacketOfType:self.tag withBody:^NSData * {
+                return bodyData;
+            }];
         }
-        [bodyData pgp_appendData:compressedData];
-
-        return [PGPPacket buildPacketOfType:self.tag withBody:^NSData * {
-            return bodyData;
-        }];
     }
+    if (!result && error && localError) {
+        *error = localError;
+    }
+    return result;
 }
 
 #pragma mark - isEqual

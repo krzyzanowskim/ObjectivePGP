@@ -23,13 +23,16 @@ NS_SWIFT_NAME(KeyID) @interface PGPKeyID : NSObject <PGPExportable, NSCopying>
 /// The four-octet Key identifier
 @property (readonly, nonatomic) NSString *shortIdentifier;
 
+/// YES when all eight octets of the Key ID are zero (wildcard / anonymous recipient).
+@property (readonly, nonatomic) BOOL isWildcard;
+
 PGP_EMPTY_INIT_UNAVAILABLE
 
 /// Initialize with eight-octet key identifier
 - (nullable instancetype)initWithLongKey:(NSData *)data NS_DESIGNATED_INITIALIZER;
 
 /// Initialize with fingerprint
-- (instancetype)initWithFingerprint:(PGPFingerprint *)fingerprint;
+- (nullable instancetype)initWithFingerprint:(PGPFingerprint *)fingerprint;
 
 @end
 

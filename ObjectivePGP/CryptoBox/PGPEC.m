@@ -24,7 +24,6 @@
 #import "PGPFoundation.h"
 
 #import <openssl/err.h>
-#import <openssl/ssl.h>
 #import <openssl/evp.h>
 #import <openssl/aes.h>
 
@@ -42,9 +41,23 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Generate ECDHE secret from private key and public part of ephemeral key
 + (nullable NSData *)generate25519PrivateEphemeralKeyWith:(NSData *)publicPartEphemeralKey curveKind:(PGPCurve)curveKind privateKey:(NSData *)privateKeyData {
-    // secret_key = reverse D bytes
-    let secret_key = [privateKeyData pgp_reversed];
-    let pkey_private_key_D = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, secret_key.bytes, secret_key.length);
+    if (!privateKeyData || privateKeyData.length == 0 || privateKeyData.length > 32) {
+        return nil;
+    }
+    if (!publicPartEphemeralKey || publicPartEphemeralKey.length != 33 || ((const uint8_t *)publicPartEphemeralKey.bytes)[0] != 0x40) {
+        return nil;
+    }
+
+    // Left-pad big-endian MPI scalar to 32 bytes, then reverse to little-endian for X25519
+    uint8_t scalarBE[32] = {0};
+    memcpy(scalarBE + (32 - privateKeyData.length), privateKeyData.bytes, privateKeyData.length);
+    uint8_t scalarLE[32] = {0};
+    for (int i = 0; i < 32; i++) {
+        scalarLE[i] = scalarBE[31 - i];
+    }
+    OPENSSL_cleanse(scalarBE, sizeof(scalarBE));
+    let pkey_private_key_D = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, scalarLE, sizeof(scalarLE));
+    OPENSSL_cleanse(scalarLE, sizeof(scalarLE));
     if (!pkey_private_key_D) {
         #if PGP_LOG_LEVEL >= PGP_DEBUG_LEVEL
         char *err_str = ERR_error_string(ERR_get_error(), NULL);
@@ -56,8 +69,8 @@ NS_ASSUME_NONNULL_BEGIN
         EVP_PKEY_free(pkey_private_key_D);
     };
 
-    let V = [publicPartEphemeralKey subdataWithRange:NSMakeRange(1, publicPartEphemeralKey.length - 1)]; // public key
-    let pkey_public_key_V = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, V.bytes , V.length);
+    const uint8_t *peerRaw = (const uint8_t *)publicPartEphemeralKey.bytes + 1;
+    let pkey_public_key_V = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peerRaw, 32);
     if (!pkey_public_key_V) {
         #if PGP_LOG_LEVEL >= PGP_DEBUG_LEVEL
         char *err_str = ERR_error_string(ERR_get_error(), NULL);
@@ -71,21 +84,30 @@ NS_ASSUME_NONNULL_BEGIN
 
     // Compute the shared point S = vR;
     size_t derived_keylen = 32;
-    let shared_key = OPENSSL_secure_malloc(derived_keylen);
+    uint8_t *shared_key = OPENSSL_secure_malloc(derived_keylen);
     let ctx = EVP_PKEY_CTX_new(pkey_private_key_D, NULL);
     pgp_defer {
         OPENSSL_secure_clear_free(shared_key, derived_keylen);
         EVP_PKEY_CTX_free(ctx);
     };
 
-    if (!ctx || EVP_PKEY_derive_init(ctx) <= 0
+    if (!shared_key || !ctx || EVP_PKEY_derive_init(ctx) <= 0
         || EVP_PKEY_derive_set_peer(ctx, pkey_public_key_V) <= 0
-        || EVP_PKEY_derive(ctx, shared_key, &derived_keylen) <= 0)
+        || EVP_PKEY_derive(ctx, shared_key, &derived_keylen) <= 0
+        || derived_keylen != 32)
     {
         #if PGP_LOG_LEVEL >= PGP_DEBUG_LEVEL
         char *err_str = ERR_error_string(ERR_get_error(), NULL);
         PGPLogDebug(@"%@", [NSString stringWithCString:err_str encoding:NSASCIIStringEncoding]);
         #endif
+        return nil;
+    }
+
+    uint8_t acc = 0;
+    for (size_t i = 0; i < derived_keylen; i++) {
+        acc |= shared_key[i];
+    }
+    if (acc == 0) {
         return nil;
     }
 
@@ -140,9 +162,12 @@ NS_ASSUME_NONNULL_BEGIN
     switch (publicKeyPacket.curveOID.curveKind) {
         case PGPCurve25519: {
             NSData *sharedKey = nil;
-
+            NSData *ephemeralPub = [self generate25519PublicEphemeralKeyWith:publicKeyPacket sharedKey:&sharedKey]; // X25519
+            if (!ephemeralPub || !sharedKey) {
+                return NO;
+            }
             if (publicKey) {
-                *publicKey = [self generate25519PublicEphemeralKeyWith:publicKeyPacket sharedKey:&sharedKey]; // X25519
+                *publicKey = ephemeralPub;
             }
 
             // Build symmetric key wrapped and encoded using sharedKey
@@ -169,8 +194,14 @@ NS_ASSUME_NONNULL_BEGIN
             [kdfInput pgp_appendData:sharedKey];
             [kdfInput pgp_appendData:kdfParam];
 
+            NSData *digest = [kdfInput pgp_HashedWithAlgorithm:publicKeyPacket.curveKDFParameters.hashAlgorithm];
+            OPENSSL_cleanse(kdfInput.mutableBytes, kdfInput.length);
+            NSUInteger kekSize = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:publicKeyPacket.curveKDFParameters.symmetricAlgorithm];
+            if (!digest || kekSize == NSNotFound || kekSize == 0 || kekSize > digest.length) {
+                return NO;
+            }
             // truncated KEK
-            let KEK = [[kdfInput pgp_HashedWithAlgorithm:publicKeyPacket.curveKDFParameters.hashAlgorithm] subdataWithRange:NSMakeRange(0, [PGPCryptoUtils keySizeOfSymmetricAlgorithm:publicKeyPacket.curveKDFParameters.symmetricAlgorithm])];
+            let KEK = [digest subdataWithRange:NSMakeRange(0, kekSize)];
 
             // Add PKCS5 padding
             let paddedData = [data pgp_PKCS5Padded];
@@ -181,11 +212,7 @@ NS_ASSUME_NONNULL_BEGIN
                 OPENSSL_secure_clear_free(aes_key, sizeof(AES_KEY));
             };
 
-            if (AES_set_encrypt_key(KEK.bytes, (int)KEK.length * sizeof(UInt64), aes_key) < 0) {
-                return NO;
-            }
-
-            if (AES_set_encrypt_key(KEK.bytes, (int)KEK.length * sizeof(UInt64), aes_key) < 0) {
+            if (!aes_key || AES_set_encrypt_key(KEK.bytes, (int)KEK.length * sizeof(UInt64), aes_key) < 0) {
                 return NO;
             }
 
@@ -230,8 +257,14 @@ NS_ASSUME_NONNULL_BEGIN
                 return @[];
             }
         
-            let SEED = [[key.signingSecretKey secretMPI:PGPMPIdentifierD] bodyData]; //
-            let pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, SEED.bytes, SEED.length);
+            let SEEDRaw = [[key.signingSecretKey secretMPI:PGPMPIdentifierD] bodyData];
+            if (!SEEDRaw || SEEDRaw.length == 0 || SEEDRaw.length > 32) {
+                return @[];
+            }
+            uint8_t seedBuf[32] = {0};
+            memcpy(seedBuf + (32 - SEEDRaw.length), SEEDRaw.bytes, SEEDRaw.length);
+            let pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seedBuf, sizeof(seedBuf));
+            OPENSSL_cleanse(seedBuf, sizeof(seedBuf));
             if (!pkey) {
                 #if PGP_LOG_LEVEL >= PGP_DEBUG_LEVEL
                 char *err_str = ERR_error_string(ERR_get_error(), NULL);
@@ -257,6 +290,9 @@ NS_ASSUME_NONNULL_BEGIN
             }
             
             NSData* hash = [toSign pgp_HashedWithAlgorithm:hashAlgorithm];
+            if (!hash) {
+                return @[];
+            }
             size_t siglen = 0;
             
             if (EVP_DigestSign(ctx, NULL, &siglen, hash.bytes, hash.length) <= 0) {
@@ -309,6 +345,17 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamalEncryptorSign:
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -336,6 +383,9 @@ NS_ASSUME_NONNULL_BEGIN
             }
 
             let Q = [[publicKeyPacket publicMPI:PGPMPIdentifierQ] bodyData]; // public key
+            if (Q.length != 33 || ((const uint8_t *)Q.bytes)[0] != 0x40) {
+                return NO;
+            }
             let publicKey = [Q subdataWithRange:NSMakeRange(1, Q.length - 1)];
             let pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, publicKey.bytes, publicKey.length);
             if (!pkey) {
@@ -362,13 +412,22 @@ NS_ASSUME_NONNULL_BEGIN
                 return NO;
             }
 
-            let r = [[signaturePacket signatureMPI:PGPMPIdentifierR] bodyData];
-            let s = [[signaturePacket signatureMPI:PGPMPIdentifierS] bodyData];
-            let signatureData = [NSMutableData data];
-            [signatureData appendData:r];
-            [signatureData appendData:s];
+            NSData *rRaw = [[signaturePacket signatureMPI:PGPMPIdentifierR] bodyData];
+            NSData *sRaw = [[signaturePacket signatureMPI:PGPMPIdentifierS] bodyData];
+            if (!rRaw || !sRaw || rRaw.length > 32 || sRaw.length > 32) {
+                return NO;
+            }
+            NSMutableData *signatureData = [NSMutableData dataWithCapacity:64];
+            uint8_t zeros[32] = {0};
+            if (rRaw.length < 32) { [signatureData appendBytes:zeros length:32 - rRaw.length]; }
+            [signatureData appendData:rRaw];
+            if (sRaw.length < 32) { [signatureData appendBytes:zeros length:32 - sRaw.length]; }
+            [signatureData appendData:sRaw];
             
             NSData* hash = [toVerify pgp_HashedWithAlgorithm:hashAlgorithm];
+            if (!hash) {
+                return NO;
+            }
             
             //let ret = EVP_DigestVerify(ctx, signatureData.bytes, signatureData.length, toVerify.bytes, toVerify.length);
             let ret = EVP_DigestVerify(ctx, signatureData.bytes, signatureData.length, hash.bytes, hash.length);
@@ -395,6 +454,17 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamalEncryptorSign:
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:

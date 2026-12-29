@@ -98,7 +98,7 @@ NS_ASSUME_NONNULL_BEGIN
     return PGPEqualObjects(self.secretKey,other.secretKey) && PGPEqualObjects(self.publicKey,other.publicKey);
 }
 
-- (NSUInteger)hash {
+- (NSUInteger)hash __attribute__((no_sanitize("unsigned-integer-overflow"))) {
     NSUInteger prime = 31;
     NSUInteger result = 1;
 
@@ -111,41 +111,57 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - Modifying Users
 
 -(void)addUserId:(NSString*)userId  passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseBlock{
-    if (self.secretKey){
-        
-        PGPUserIDPacket * packet = [PGPUserIDPacket.alloc initWithUserID:userId];
-        PGPUser * secretUser = [PGPUser.alloc initWithUserIDPacket:packet];
-        
-        // selfCertify the user with the secret key
-        let secretKeySignaturePacket = [self buildSignaturePacketForKeyPacket:self.secretKey.primaryKeyPacket
-                                                                         user:secretUser
-                                                                isPrimaryUser:NO
-                                                             passphraseForKey:passphraseBlock];
-        if (secretKeySignaturePacket){
-            secretUser.selfCertifications = [secretUser.selfCertifications arrayByAddingObject:secretKeySignaturePacket];
-        }
-        
-        NSMutableArray* muSecretUsers = [self.secretKey.users mutableCopy] ? : NSMutableArray.new;
+    if (!userId) {
+        return;
+    }
+
+    NSArray<PGPUser *> *origSecretUsers = self.secretKey.users;
+    NSArray<PGPUser *> *origPublicUsers = self.publicKey.users;
+
+    PGPUser *secretUser = nil;
+    if (self.secretKey) {
+        PGPUserIDPacket *packet = [PGPUserIDPacket.alloc initWithUserID:userId];
+        secretUser = [PGPUser.alloc initWithUserIDPacket:packet];
+        NSMutableArray *muSecretUsers = [origSecretUsers mutableCopy] ?: NSMutableArray.new;
         [muSecretUsers addObject:secretUser];
         self.secretKey.users = muSecretUsers.copy;
     }
-    if (self.publicKey){
-        
-        PGPUserIDPacket * packet = [PGPUserIDPacket.alloc initWithUserID:userId];
-        PGPUser * publicUser = [PGPUser.alloc initWithUserIDPacket:packet];
-       
-        // selfCertify the user with the public key
-        let publicKeySignaturePacket = [self buildSignaturePacketForKeyPacket:self.publicKey.primaryKeyPacket
-                                                                         user:publicUser
-                                                                isPrimaryUser:NO
-                                                             passphraseForKey:passphraseBlock];
-        if (publicKeySignaturePacket){
-            publicUser.selfCertifications = [publicUser.selfCertifications arrayByAddingObject:publicKeySignaturePacket];
-        }
-        
-        NSMutableArray* muPublicUsers = [self.publicKey.users mutableCopy] ? : NSMutableArray.new;
+
+    PGPUser *publicUser = nil;
+    if (self.publicKey) {
+        PGPUserIDPacket *packet = [PGPUserIDPacket.alloc initWithUserID:userId];
+        publicUser = [PGPUser.alloc initWithUserIDPacket:packet];
+        NSMutableArray *muPublicUsers = [origPublicUsers mutableCopy] ?: NSMutableArray.new;
         [muPublicUsers addObject:publicUser];
         self.publicKey.users = muPublicUsers.copy;
+    }
+
+    PGPPacket *certKeyPacket = self.secretKey.primaryKeyPacket ?: self.publicKey.primaryKeyPacket;
+    PGPUser *certUser = secretUser ?: publicUser;
+    PGPSignaturePacket *certSig = nil;
+    if (certKeyPacket && certUser) {
+        // Sign once and attach the same self-certification to both secret and public halves.
+        certSig = [self buildSignaturePacketForKeyPacket:certKeyPacket
+                                                    user:certUser
+                                           isPrimaryUser:NO
+                                        passphraseForKey:passphraseBlock];
+    }
+
+    if (certSig) {
+        if (secretUser) {
+            secretUser.selfCertifications = [secretUser.selfCertifications arrayByAddingObject:certSig];
+        }
+        if (publicUser) {
+            publicUser.selfCertifications = [publicUser.selfCertifications arrayByAddingObject:[certSig copy]];
+        }
+    } else {
+        // Do not leave uncertified User IDs attached when signing fails.
+        if (self.secretKey) {
+            self.secretKey.users = origSecretUsers;
+        }
+        if (self.publicKey) {
+            self.publicKey.users = origPublicUsers;
+        }
     }
 }
 
@@ -205,25 +221,25 @@ NS_ASSUME_NONNULL_BEGIN
         return nil;
     }
     
-    let signaturePacket = [PGPSignaturePacket signaturePacket:PGPSignaturePositiveCertificationUserIDandPublicKey hashAlgorithm:PGPHashSHA256];
+    PGPHashAlgorithm certHash = (keyPacket.publicKeyAlgorithm == PGPPublicKeyAlgorithmEd448) ? PGPHashSHA512 : PGPHashSHA256;
+    let signaturePacket = [PGPSignaturePacket signaturePacket:PGPSignaturePositiveCertificationUserIDandPublicKey hashAlgorithm:certHash];
     signaturePacket.version = keyPacket.version;
     signaturePacket.publicKeyAlgorithm = keyPacket.publicKeyAlgorithm;
 
-    let issuerKeyIDSubpacket = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerKeyID andValue:keyPacket.keyID];
-    let fingerprintSubpacket = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerFingerprint andValue:[keyPacket.fingerprint exportV4HashedData]];
-    var preferredKeyServer = (PGPSignatureSubpacket*)nil;
-    
-    NSMutableArray * hashedSubPackets = [self.signatureCommonHashedSubpackets mutableCopy]?:NSMutableArray.new;
-    
-    [hashedSubPackets addObject:[[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypePrimaryUserID andValue:@(isPrimary)]];
-    
-    
-    signaturePacket.hashedSubpackets = hashedSubPackets.copy;
+    let fingerprintSubpacket = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerFingerprint andValue:[keyPacket.fingerprint exportFingerprintSubpacketData]];
 
-    if (preferredKeyServer){
-        signaturePacket.unhashedSubpackets = @[issuerKeyIDSubpacket, fingerprintSubpacket,preferredKeyServer];
-    }
-    else{
+    if (keyPacket.version == 0x06) {
+        signaturePacket.hashedSubpackets = @[
+            [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeSignatureCreationTime andValue:NSDate.date],
+            [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypePrimaryUserID andValue:@(isPrimary)],
+            fingerprintSubpacket
+        ];
+        signaturePacket.unhashedSubpackets = @[];
+    } else {
+        let issuerKeyIDSubpacket = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerKeyID andValue:keyPacket.keyID];
+        NSMutableArray *hashedSubPackets = [self.signatureCommonHashedSubpackets mutableCopy] ?: NSMutableArray.new;
+        [hashedSubPackets addObject:[[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypePrimaryUserID andValue:@(isPrimary)]];
+        signaturePacket.hashedSubpackets = hashedSubPackets.copy;
         signaturePacket.unhashedSubpackets = @[issuerKeyIDSubpacket, fingerprintSubpacket];
     }
 

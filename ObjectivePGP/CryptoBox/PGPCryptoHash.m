@@ -14,6 +14,8 @@
 #import <CommonCrypto/CommonCrypto.h>
 #import <Foundation/Foundation.h>
 #import <openssl/ripemd.h>
+#import <openssl/evp.h>
+#import <openssl/crypto.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -33,6 +35,10 @@ NSData *_Nullable PGPCalculateHash(PGPHashAlgorithm algorithm, NS_NOESCAPE PGPUp
             return PGPsha512(update);
         case PGPHashRIPEMD160:
             return PGPripemd160(update);
+        case PGPHashSHA3_256:
+            return PGPsha3_256(update);
+        case PGPHashSHA3_512:
+            return PGPsha3_512(update);
         default:
             PGPLogWarning(@"Hash algorithm code %@ is not supported.", @(algorithm));
     }
@@ -79,5 +85,46 @@ commonHashImpl(sha256, CC_SHA256_Init, CC_SHA256_Update, CC_SHA256_Final, CC_SHA
 commonHashImpl(sha384, CC_SHA384_Init, CC_SHA384_Update, CC_SHA384_Final, CC_SHA512_CTX, CC_SHA384_DIGEST_LENGTH);
 commonHashImpl(sha512, CC_SHA512_Init, CC_SHA512_Update, CC_SHA512_Final, CC_SHA512_CTX, CC_SHA512_DIGEST_LENGTH);
 commonHashImpl(ripemd160, RIPEMD160_Init, RIPEMD160_Update, RIPEMD160_Final, RIPEMD160_CTX, RIPEMD160_DIGEST_LENGTH);
+
+#define evpHashImpl(name, EVPfn, DIGEST_LENGTH)                              \
+    NSData *_Nullable PGP##name(NS_NOESCAPE PGPUpdateBlock update) {          \
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();                                 \
+        if (!ctx) {                                                         \
+            return nil;                                                     \
+        }                                                                   \
+        if (EVP_DigestInit_ex(ctx, EVPfn(), NULL) != 1) {                   \
+            EVP_MD_CTX_free(ctx);                                           \
+            return nil;                                                     \
+        }                                                                   \
+        __block BOOL updateOK = YES;                                        \
+        if (update) {                                                       \
+            update(^(const void *data, int lenght) {                        \
+                if (!updateOK) {                                            \
+                    return;                                                 \
+                }                                                           \
+                if (lenght < 0 || (lenght > 0 && !data)) {                  \
+                    updateOK = NO;                                          \
+                    return;                                                 \
+                }                                                           \
+                if (lenght > 0 && EVP_DigestUpdate(ctx, data, (size_t)lenght) != 1) { \
+                    updateOK = NO;                                          \
+                }                                                           \
+            });                                                             \
+        }                                                                   \
+        UInt8 outbuf[DIGEST_LENGTH];                                        \
+        unsigned int outLen = 0;                                            \
+        int ok = updateOK ? EVP_DigestFinal_ex(ctx, outbuf, &outLen) : 0;   \
+        EVP_MD_CTX_free(ctx);                                               \
+        if (ok != 1 || outLen != DIGEST_LENGTH) {                           \
+            OPENSSL_cleanse(outbuf, sizeof(outbuf));                        \
+            return nil;                                                     \
+        }                                                                   \
+        NSData *res = [NSData dataWithBytes:outbuf length:DIGEST_LENGTH];   \
+        OPENSSL_cleanse(outbuf, sizeof(outbuf));                            \
+        return res;                                                         \
+    }
+
+evpHashImpl(sha3_256, EVP_sha3_256, 32)
+evpHashImpl(sha3_512, EVP_sha3_512, 64)
 
 NS_ASSUME_NONNULL_END

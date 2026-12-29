@@ -18,11 +18,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface PGPSignatureSubpacketEmbeddedSignature : NSObject <NSCopying, PGPExportable>
 
+@property (nonatomic, copy, readonly) PGPSignaturePacket *signaturePacket;
+
 PGP_EMPTY_INIT_UNAVAILABLE
 
 - (instancetype)initWithSignature:(PGPSignaturePacket *)signature NS_DESIGNATED_INITIALIZER;
 
-+ (instancetype)packetWithData:(NSData *)packetBodyData;
++ (nullable instancetype)packetWithData:(NSData *)packetBodyData;
+
+- (nullable NSData *)exportWithType:(PGPSignatureSubpacketType)type error:(NSError * __autoreleasing _Nullable *)error;
 
 @end
 

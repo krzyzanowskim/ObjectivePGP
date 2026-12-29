@@ -17,12 +17,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface PGPSignatureSubpacketEmbeddedSignature ()
-
-@property (nonatomic, copy, readonly) PGPSignaturePacket *signaturePacket;
-
-@end
-
 @implementation PGPSignatureSubpacketEmbeddedSignature
 
 - (instancetype)initWithSignature:(PGPSignaturePacket *)signature {
@@ -32,14 +26,19 @@ NS_ASSUME_NONNULL_BEGIN
     return self;
 }
 
-+ (instancetype)packetWithData:(NSData *)packetBodyData {
-    let signaturePacket = [PGPSignaturePacket packetWithBody:packetBodyData];
-    let embeddedSignature = [[PGPSignatureSubpacketEmbeddedSignature alloc] initWithSignature:signaturePacket];
-    return embeddedSignature;
++ (nullable instancetype)packetWithData:(NSData *)packetBodyData {
+    let _Nullable signaturePacket = [PGPSignaturePacket packetWithBody:packetBodyData];
+    if (!signaturePacket) {
+        return nil;
+    }
+    return [[PGPSignatureSubpacketEmbeddedSignature alloc] initWithSignature:signaturePacket];
 }
 
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
-    let type = PGPSignatureSubpacketTypeEmbeddedSignature;
+    return [self exportWithType:PGPSignatureSubpacketTypeEmbeddedSignature error:error];
+}
+
+- (nullable NSData *)exportWithType:(PGPSignatureSubpacketType)type error:(NSError * __autoreleasing _Nullable *)error {
     let typedData = [NSMutableData dataWithBytes:&type length:1];
 
     let signatureValue = PGPCast(self.signaturePacket, PGPSignaturePacket);
@@ -59,6 +58,18 @@ NS_ASSUME_NONNULL_BEGIN
     [output appendData:typedData];
     
     return output;
+}
+
+- (BOOL)isEqual:(id)other {
+    if (self == other) { return YES; }
+    if ([other isKindOfClass:self.class]) {
+        return PGPEqualObjects(self.signaturePacket, ((PGPSignatureSubpacketEmbeddedSignature *)other).signaturePacket);
+    }
+    return NO;
+}
+
+- (NSUInteger)hash {
+    return 31 + self.signaturePacket.hash;
 }
 
 - (id)copyWithZone:(nullable NSZone *)zone {

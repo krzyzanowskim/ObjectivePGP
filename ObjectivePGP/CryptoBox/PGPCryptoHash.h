@@ -22,5 +22,7 @@ NSData *_Nullable PGPsha256(NS_NOESCAPE PGPUpdateBlock update);
 NSData *_Nullable PGPsha384(NS_NOESCAPE PGPUpdateBlock update);
 NSData *_Nullable PGPsha512(NS_NOESCAPE PGPUpdateBlock update);
 NSData *_Nullable PGPripemd160(NS_NOESCAPE PGPUpdateBlock update);
+NSData *_Nullable PGPsha3_256(NS_NOESCAPE PGPUpdateBlock update);
+NSData *_Nullable PGPsha3_512(NS_NOESCAPE PGPUpdateBlock update);
 
 NS_ASSUME_NONNULL_END

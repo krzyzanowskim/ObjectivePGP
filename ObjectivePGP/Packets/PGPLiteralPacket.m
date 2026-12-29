@@ -45,19 +45,34 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSUInteger)parsePacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
     NSUInteger position = [super parsePacketBody:packetBody error:error];
 
+    if (position + 6 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated literal packet" }];
+        }
+        return packetBody.length;
+    }
+
     // A one-octet field that describes how the data is formatted.
     [packetBody getBytes:&_format range:(NSRange){position, 1}];
     position = position + 1;
 
-    NSAssert(self.format == PGPLiteralPacketBinary || self.format == PGPLiteralPacketText || self.format == PGPLiteralPacketTextUTF8, @"Unkown data format");
     if (self.format != PGPLiteralPacketBinary && self.format != PGPLiteralPacketText && self.format != PGPLiteralPacketTextUTF8) {
-        // skip
-        return 1 + packetBody.length;
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported literal packet format" }];
+        }
+        return packetBody.length;
     }
 
     UInt8 filenameLength = 0;
     [packetBody getBytes:&filenameLength range:(NSRange){position, 1}];
     position = position + 1;
+
+    if (position + filenameLength + 4 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated literal packet filename or timestamp" }];
+        }
+        return packetBody.length;
+    }
 
     // filename
     if (filenameLength > 0) {
@@ -86,20 +101,21 @@ NS_ASSUME_NONNULL_BEGIN
             break;
     }
 
-    return position;
+    return packetBody.length;
 }
 
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
-    @autoreleasepool {
-        if (!self.literalRawData) {
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"Missing literal data" }];
-            }
-            return nil;
+    if (!self.literalRawData) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"Missing literal data" }];
         }
+        return nil;
+    }
 
+    NSData *result = nil;
+    @autoreleasepool {
         pgpweakify(self);
-        return [PGPPacket buildPacketOfType:self.tag withBody:^NSData * {
+        result = [PGPPacket buildPacketOfType:self.tag withBody:^NSData * {
             pgpstrongify(self);
 
             let bodyData = [NSMutableData data];
@@ -137,6 +153,7 @@ NS_ASSUME_NONNULL_BEGIN
             return bodyData;
         }];
     }
+    return result;
 }
 
 #pragma mark - isEqual

@@ -24,6 +24,10 @@ NS_SWIFT_NAME(KeyGenerator) @interface PGPKeyGenerator : NSObject
 
 - (PGPKey *)generateFor:(NSString *)userID passphrase:(nullable NSString *)passphrase;
 
++ (nullable PGPKey *)generateV4KeyWithMLKEMSubkeyForUserID:(NSString *)userID mlKemAlgorithm:(PGPPublicKeyAlgorithm)mlKemAlgorithm hashAlgorithm:(PGPHashAlgorithm)hashAlgorithm passphrase:(nullable NSString *)passphrase error:(NSError * __autoreleasing _Nullable * _Nullable)error;
+
++ (nullable PGPKey *)generateV6KeyWithPrimaryAlgorithm:(PGPPublicKeyAlgorithm)primaryAlgorithm mlKemAlgorithm:(PGPPublicKeyAlgorithm)mlKemAlgorithm userID:(NSString *)userID hashAlgorithm:(PGPHashAlgorithm)hashAlgorithm passphrase:(nullable NSString *)passphrase error:(NSError * __autoreleasing _Nullable * _Nullable)error;
+
 - (instancetype)initWithAlgorithm:(PGPPublicKeyAlgorithm)algorithm keyBitsLength:(int)bits cipherAlgorithm:(PGPSymmetricAlgorithm)cipherAlgorithm hashAlgorithm:(PGPHashAlgorithm)hashAlgorithm;
 
 @end

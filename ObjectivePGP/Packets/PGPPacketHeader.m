@@ -63,14 +63,14 @@ NS_ASSUME_NONNULL_BEGIN
     } else if (isExpectingPartialData && lengthOctets[0] >= 224 && lengthOctets[0] < 255) {
         // 4.2.2.4.  Partial Body Length
         // partialBodyLen = 1 << (1st_octet & 0x1F);
-        *bodyLength = 1 << (lengthOctets[0] & 0x1F);
+        *bodyLength = (NSUInteger)1 << (lengthOctets[0] & 0x1F);
         *bytesCount = 1;
         *isPartial = YES;
     } else if (lengthOctets[0] == 255) {
         // 4.2.2.3.  Five-Octet Length
         // bodyLen = (2nd_octet << 24) | (3rd_octet << 16) |
         //           (4th_octet << 8)  | 5th_octet
-        *bodyLength = (lengthOctets[1] << 24) | (lengthOctets[2] << 16) | (lengthOctets[3] << 8) | lengthOctets[4];
+        *bodyLength = ((NSUInteger)lengthOctets[1] << 24) | ((NSUInteger)lengthOctets[2] << 16) | ((NSUInteger)lengthOctets[3] << 8) | (NSUInteger)lengthOctets[4];
         *bytesCount = 5;
     } else {
         // indeterminate length? that's not how it suppose to work, buy hey!

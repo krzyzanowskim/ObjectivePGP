@@ -11,8 +11,16 @@
 #import "PGPKey.h"
 #import "PGPLiteralPacket.h"
 #import "PGPMPI.h"
+#import "PGPCryptoUtils.h"
+#import "PGPPQCSignatures.h"
+#import "PGPSecretKeyPacket+Private.h"
+#import "PGPPublicKeyPacket+Private.h"
 #import "PGPPKCSEmsa.h"
 #import "PGPPartialKey.h"
+#import "PGPPartialKey+Private.h"
+#import "PGPSignatureSubpacketEmbeddedSignature.h"
+#import "PGPPartialSubKey+Private.h"
+#import "PGPPartialSubKey.h"
 #import "PGPRSA.h"
 #import "PGPDSA.h"
 #import "PGPEC.h"
@@ -41,11 +49,342 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface PGPSignaturePacket ()
 
+@property (nonatomic, copy, nullable) NSData *rawV6SignedPartData;
+@property (nonatomic, strong, nullable) NSArray<PGPSignatureSubpacket *> *rawV6SignedSubpacketsRef;
+
 - (instancetype)init NS_DESIGNATED_INITIALIZER;
 
 @end
 
 @implementation PGPSignaturePacket
+
+- (BOOL)isValidPQCSubkeyBindingHash {
+    return PGPRawHashAllowedForSignature(self.hashAlgoritm);
+}
+
+- (nullable NSData *)v6HashedIssuerFingerprint {
+    return PGPSignatureHashedV6IssuerFingerprint(self);
+}
+
+static NSData * _Nullable PGPSignatureHashedV6IssuerFingerprint(PGPSignaturePacket *sig) {
+    NSData *found = nil;
+    for (PGPSignatureSubpacket *sp in sig.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeIssuerFingerprint) {
+            NSData *fp = PGPCast(sp.value, NSData);
+            if ([fp isKindOfClass:NSData.class] && fp.length == 33 && ((const uint8_t *)fp.bytes)[0] == 0x06) {
+                found = [fp subdataWithRange:NSMakeRange(1, 32)];
+            } else {
+                return nil;
+            }
+        }
+    }
+    return found;
+}
+
+static BOOL PGPSignatureIssuerFingerprintVersionValid(PGPSignaturePacket *sig) {
+    NSArray<PGPSignatureSubpacket *> *source = (sig.version == 0x06) ? sig.hashedSubpackets : sig.subpackets;
+    for (PGPSignatureSubpacket *sp in source) {
+        if ((sp.type & 0x7F) != PGPSignatureSubpacketTypeIssuerFingerprint) {
+            continue;
+        }
+        NSData *fp = PGPCast(sp.value, NSData);
+        if (![fp isKindOfClass:NSData.class] || fp.length == 0) {
+            return NO;
+        }
+        if (((const uint8_t *)fp.bytes)[0] != sig.version) {
+            return NO;
+        }
+        if (sig.version == 0x04 && fp.length != 21) {
+            return NO;
+        }
+        if (sig.version == 0x06 && fp.length != 33) {
+            return NO;
+        }
+    }
+    if (sig.version == 0x04) {
+        // RFC 9580 §5.2.3.35: If both hashed Issuer Fingerprint (v4) and hashed Issuer Key ID
+        // are present, the Key ID MUST match the low 64 bits of the fingerprint.
+        NSData *hashedV4Fp = nil;
+        PGPKeyID *hashedKeyID = nil;
+        for (PGPSignatureSubpacket *sp in sig.hashedSubpackets) {
+            PGPSignatureSubpacketType st = (PGPSignatureSubpacketType)(sp.type & 0x7F);
+            if (st == PGPSignatureSubpacketTypeIssuerFingerprint) {
+                NSData *fp = PGPCast(sp.value, NSData);
+                if (fp.length == 21 && ((const uint8_t *)fp.bytes)[0] == 0x04) {
+                    hashedV4Fp = fp;
+                }
+            } else if (st == PGPSignatureSubpacketTypeIssuerKeyID) {
+                PGPKeyID *kid = PGPCast(sp.value, PGPKeyID);
+                if (kid) {
+                    hashedKeyID = kid;
+                }
+            }
+        }
+        if (hashedV4Fp && hashedKeyID) {
+            PGPKeyID *fpKeyID = [[PGPKeyID alloc] initWithLongKey:[hashedV4Fp subdataWithRange:NSMakeRange(hashedV4Fp.length - 8, 8)]];
+            if (!PGPEqualObjects(fpKeyID, hashedKeyID)) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static BOOL PGPSignatureHasHashedCreationTimeIfV6(PGPSignaturePacket *sig) {
+    if (sig.version != 0x06) {
+        return YES;
+    }
+    for (PGPSignatureSubpacket *sp in sig.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeSignatureCreationTime && [sp.value isKindOfClass:NSDate.class]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL PGPSignatureHasUnknownCriticalHashedSubpacket(PGPSignaturePacket *sig) {
+    for (PGPSignatureSubpacket *sp in sig.hashedSubpackets) {
+        if (sp.isCritical && ![PGPSignatureSubpacket isSupportedCriticalSubpacketType:(PGPSignatureSubpacketType)(sp.type & 0x7F)]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL PGPAlgorithmIsRSAForSigning(PGPPublicKeyAlgorithm alg, UInt8 sigVersion) {
+    if (sigVersion == 0x06) {
+        return alg == PGPPublicKeyAlgorithmRSA;
+    }
+    return alg == PGPPublicKeyAlgorithmRSA ||
+           alg == PGPPublicKeyAlgorithmRSASignOnly;
+}
+
+static BOOL PGPIsWeakPQCSubkeyBindingHash(PGPHashAlgorithm hashAlg) {
+    return hashAlg == PGPHashMD5 || hashAlg == PGPHashSHA1 || hashAlg == PGPHashRIPEMD160 ||
+           [PGPCryptoUtils hashSizeOfHashAlhorithm:hashAlg] == NSNotFound;
+}
+
+static BOOL PGPHashAllowedForSignature(PGPHashAlgorithm hashAlg, PGPPublicKeyAlgorithm pubAlg, UInt8 sigVersion) {
+    if (PGPAlgorithmIsPQCSignature(pubAlg) || pubAlg == PGPPublicKeyAlgorithmEd25519) {
+        return PGPRawHashAllowedForSignature(hashAlg);
+    }
+    if (pubAlg == PGPPublicKeyAlgorithmEd448) {
+        NSUInteger hs = [PGPCryptoUtils hashSizeOfHashAlhorithm:hashAlg];
+        return hs != NSNotFound && hs >= 64;
+    }
+    if (sigVersion == 0x06) {
+        if (hashAlg == PGPHashMD5 || hashAlg == PGPHashSHA1 || hashAlg == PGPHashRIPEMD160) {
+            return NO;
+        }
+        return [PGPCryptoUtils v6SaltSizeOfHashAlgorithm:hashAlg] > 0;
+    }
+    NSUInteger hs = (NSUInteger)[PGPCryptoUtils hashSizeOfHashAlhorithm:hashAlg];
+    return hs != NSNotFound && hs >= 16;
+}
+
+- (nullable NSData *)buildHashInputForDataToSign:(NSData *)dataToSign {
+    if (!dataToSign) {
+        return nil;
+    }
+    NSData *signedPartData = [self buildSignedPart:self.hashedSubpackets];
+    NSData *trailerData = [self calculateTrailerFor:signedPartData];
+    if (!trailerData) {
+        return nil;
+    }
+    NSMutableData *hashInput = [NSMutableData dataWithCapacity:self.saltData.length + dataToSign.length + signedPartData.length + trailerData.length];
+    if (self.version == 0x06 && self.saltData) {
+        [hashInput appendData:self.saltData];
+    }
+    [hashInput appendData:dataToSign];
+    [hashInput appendData:signedPartData];
+    [hashInput appendData:trailerData];
+    return hashInput;
+}
+
+- (BOOL)verifyCryptographicSignatureWithHashInput:(NSData *)toHashData digest:(NSData *)hashedData publicKeyPacket:(PGPPublicKeyPacket *)signingKeyPacket error:(NSError * __autoreleasing _Nullable *)error {
+    if (!toHashData || !hashedData || hashedData.length < 2 || !PGPEqualObjects(self.signedHashValueData, [hashedData subdataWithRange:NSMakeRange(0, 2)])) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Verification failed. Signature hash validation failed." }];
+        }
+        return NO;
+    }
+
+    PGPPublicKeyAlgorithm alg = signingKeyPacket.publicKeyAlgorithm;
+    if ([PGPPQCSignatures supportsAlgorithm:alg]) {
+        if (!self.rawSignatureData || !signingKeyPacket.rawPublicKeyData) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Missing signature or public key material." }];
+            }
+            return NO;
+        }
+        BOOL ok = [PGPPQCSignatures verifyDataDigest:hashedData signatureData:self.rawSignatureData publicKeyData:signingKeyPacket.rawPublicKeyData algorithm:alg];
+        if (!ok && error && !*error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature verification failed." }];
+        }
+        return ok;
+    }
+
+    switch (alg) {
+        case PGPPublicKeyAlgorithmRSA:
+        case PGPPublicKeyAlgorithmRSASignOnly: {
+            let signatureMPI = [self signatureMPI:PGPMPIdentifierN] ?: [self signatureMPI:PGPMPIdentifierM];
+            let _Nullable encryptedEmData = [signatureMPI bodyData];
+            let _Nullable decryptedEmData = [PGPRSA publicDecrypt:encryptedEmData withPublicKeyPacket:signingKeyPacket];
+            let keySize = ([signingKeyPacket publicMPI:PGPMPIdentifierN].bigNum.bitsCount + 7) / 8;
+            let emData = [PGPPKCSEmsa encode:self.hashAlgoritm message:toHashData encodedMessageLength:keySize error:error];
+            if (!emData || !decryptedEmData || !PGPEqualObjects(emData, decryptedEmData)) {
+                if (error && !*error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"em hash dont match" }];
+                }
+                return NO;
+            }
+            return YES;
+        }
+        case PGPPublicKeyAlgorithmDSA:
+            return [PGPDSA verify:hashedData signature:self withPublicKeyPacket:signingKeyPacket error:error];
+        case PGPPublicKeyAlgorithmECDSA:
+        case PGPPublicKeyAlgorithmEdDSA: {
+            let isValid = [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
+            if (!isValid && error && !*error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EC signature" }];
+            }
+            return isValid;
+        }
+        default:
+            PGPLogWarning(@"Algorithm %@ is not supported.", @(alg));
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature algorithm is not supported." }];
+            }
+            return NO;
+    }
+}
+
+- (BOOL)verifyPGCKeySignatureWithToSignData:(NSData *)toSignData primaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket {
+    if (!toSignData || !primaryPacket || self.publicKeyAlgorithm != primaryPacket.publicKeyAlgorithm || !PGPHashAllowedForSignature(self.hashAlgoritm, self.publicKeyAlgorithm, self.version) || !PGPSignatureIssuerFingerprintVersionValid(self) || PGPSignatureHasUnknownCriticalHashedSubpacket(self) || !PGPSignatureHasHashedCreationTimeIfV6(self)) {
+        return NO;
+    }
+    if (self.version == 0x06) {
+        NSData *issuerFp = PGPSignatureHashedV6IssuerFingerprint(self);
+        if (issuerFp && !PGPEqualObjects(issuerFp, primaryPacket.fingerprint.hashedData)) {
+            return NO;
+        }
+    }
+    NSData *toHash = [self buildHashInputForDataToSign:toSignData];
+    NSData *dataDigest = toHash ? [toHash pgp_HashedWithAlgorithm:self.hashAlgoritm] : nil;
+    return [self verifyCryptographicSignatureWithHashInput:toHash digest:dataDigest publicKeyPacket:primaryPacket error:nil];
+}
+
+- (BOOL)verifyKeyBindingSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket subKeyPacket:(PGPPublicKeyPacket *)subKeyPacket {
+    if (self.type != PGPSignatureSubkeyBinding || !primaryPacket || !subKeyPacket || primaryPacket.version != subKeyPacket.version || self.version != primaryPacket.version) {
+        return NO;
+    }
+    if ((PGPAlgorithmIsPQC(primaryPacket.publicKeyAlgorithm) || PGPAlgorithmIsPQC(subKeyPacket.publicKeyAlgorithm)) &&
+        PGPIsWeakPQCSubkeyBindingHash(self.hashAlgoritm)) {
+        return NO;
+    }
+    NSData *toSignData = [self buildPGCDataToSignForType:PGPSignatureSubkeyBinding inputData:nil primaryKeyPacket:primaryPacket subKeyPacket:subKeyPacket userID:nil error:nil];
+    return [self verifyPGCKeySignatureWithToSignData:toSignData primaryKeyPacket:primaryPacket];
+}
+
+- (BOOL)verifySubkeyRevocationSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket subKeyPacket:(PGPPublicKeyPacket *)subKeyPacket {
+    if (self.type != PGPSignatureSubkeyRevocation || !primaryPacket || !subKeyPacket || primaryPacket.version != subKeyPacket.version || self.version != primaryPacket.version) {
+        return NO;
+    }
+    NSData *toSignData = [self buildPGCDataToSignForType:PGPSignatureSubkeyRevocation inputData:nil primaryKeyPacket:primaryPacket subKeyPacket:subKeyPacket userID:nil error:nil];
+    return [self verifyPGCKeySignatureWithToSignData:toSignData primaryKeyPacket:primaryPacket];
+}
+
+- (BOOL)verifyPrimaryKeyRevocationSignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket {
+    if (self.type != PGPSignatureKeyRevocation || !primaryPacket || self.version != primaryPacket.version) {
+        return NO;
+    }
+    NSData *toSignData = [self buildPGCDataToSignForType:PGPSignatureKeyRevocation inputData:nil primaryKeyPacket:primaryPacket subKeyPacket:nil userID:nil error:nil];
+    return [self verifyPGCKeySignatureWithToSignData:toSignData primaryKeyPacket:primaryPacket];
+}
+
+- (BOOL)verifyDirectKeySignatureWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket {
+    if (self.type != PGPSignatureDirectlyOnKey || !primaryPacket || self.version != primaryPacket.version) {
+        return NO;
+    }
+    NSData *toSignData = [self buildPGCDataToSignForType:PGPSignatureDirectlyOnKey inputData:nil primaryKeyPacket:primaryPacket subKeyPacket:nil userID:nil error:nil];
+    return [self verifyPGCKeySignatureWithToSignData:toSignData primaryKeyPacket:primaryPacket];
+}
+
+- (BOOL)verifyUserIDCertificationWithPrimaryKeyPacket:(PGPPublicKeyPacket *)primaryPacket userID:(NSString *)userID {
+    if (self.type < PGPSignatureGenericCertificationUserIDandPublicKey || self.type > PGPSignaturePositiveCertificationUserIDandPublicKey || !primaryPacket || self.version != primaryPacket.version) {
+        return NO;
+    }
+    NSData *toSignData = [self buildPGCDataToSignForType:self.type inputData:nil primaryKeyPacket:primaryPacket subKeyPacket:nil userID:userID error:nil];
+    return [self verifyPGCKeySignatureWithToSignData:toSignData primaryKeyPacket:primaryPacket];
+}
+
+
+static NSArray<PGPSignatureSubpacket *> * _Nullable PGPStrictParseV6SubpacketArray(NSData *data) {
+    NSMutableArray<PGPSignatureSubpacket *> *out = [NSMutableArray array];
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger pos = 0;
+    while (pos < data.length) {
+        if (data.length - pos < 2) { return nil; }
+        uint8_t first = bytes[pos];
+        NSUInteger hdrLen = 0;
+        uint64_t fullLength = 0;
+        if (first < 192) {
+            hdrLen = 2;
+            fullLength = first;
+        } else if (first < 255) {
+            if (data.length - pos < 3) { return nil; }
+            hdrLen = 3;
+            fullLength = (uint64_t)((first - 192) * 256 + bytes[pos + 1] + 192);
+        } else {
+            if (data.length - pos < 6) { return nil; }
+            hdrLen = 6;
+            uint32_t be = 0;
+            memcpy(&be, bytes + pos + 1, 4);
+            fullLength = CFSwapInt32BigToHost(be);
+        }
+        if (fullLength < 1 || fullLength - 1 > data.length - pos - hdrLen) { return nil; }
+        NSUInteger bodyLength = (NSUInteger)fullLength - 1;
+        NSUInteger step = (hdrLen - 1) + (NSUInteger)fullLength;
+        PGPSignatureSubpacketHeader *hdr = [[PGPSignatureSubpacketHeader alloc] init];
+        hdr.type = (PGPSignatureSubpacketType)bytes[pos + hdrLen - 1];
+        hdr.headerLength = hdrLen;
+        hdr.bodyLength = bodyLength;
+        NSData *subBody = [data subdataWithRange:NSMakeRange(pos + hdrLen, bodyLength)];
+        PGPSignatureSubpacket *sp = [[PGPSignatureSubpacket alloc] initWithHeader:hdr body:subBody];
+        if (!sp || sp.length != step) { return nil; }
+        [out addObject:sp];
+        pos += step;
+    }
+    return pos == data.length ? out : nil;
+}
+
+- (void)setHashedSubpackets:(NSArray<PGPSignatureSubpacket *> *)hashedSubpackets {
+    _hashedSubpackets = [hashedSubpackets copy];
+    self.rawV6SignedPartData = nil;
+    self.rawV6SignedSubpacketsRef = nil;
+}
+
+static BOOL PGPRawHashAllowedForSignature(PGPHashAlgorithm hashAlg) {
+    if (hashAlg == PGPHashMD5 || hashAlg == PGPHashSHA1 || hashAlg == PGPHashRIPEMD160) {
+        return NO;
+    }
+    NSUInteger hs = (NSUInteger)[PGPCryptoUtils hashSizeOfHashAlhorithm:hashAlg];
+    return hs != NSNotFound && hs >= 32;
+}
+
+static NSData *PGPSubpacketsWithVersionLength(NSArray *subpackets, UInt8 version) {
+    NSData *v4Collection = [PGPSignaturePacket buildSubpacketsCollectionData:subpackets];
+    NSData *rawBody = v4Collection.length >= 2 ? [v4Collection subdataWithRange:NSMakeRange(2, v4Collection.length - 2)] : [NSData data];
+    if (version == 0x06) {
+        NSMutableData *out = [NSMutableData dataWithCapacity:4 + rawBody.length];
+        uint32_t lenBE = CFSwapInt32HostToBig((uint32_t)rawBody.length);
+        [out appendBytes:&lenBE length:4];
+        [out appendData:rawBody];
+        return out;
+    }
+    return v4Collection;
+}
+
 
 - (instancetype)init {
     if (self = [super init]) {
@@ -70,6 +409,27 @@ NS_ASSUME_NONNULL_BEGIN
     return PGPSignaturePacketTag;
 }
 
++ (NSUInteger)fixedSignatureLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg {
+    switch (alg) {
+        case PGPPublicKeyAlgorithmEd25519:
+            return 64;
+        case PGPPublicKeyAlgorithmEd448:
+            return 114;
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+            return 3373;
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+            return 4741;
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+            return 7856;
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+            return 17088;
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+            return 29792;
+        default:
+            return 0;
+    }
+}
+
 #pragma mark - isEqual
 
 - (BOOL)isEqual:(id)other {
@@ -82,15 +442,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)isEqualToSignaturePacket:(PGPSignaturePacket *)packet {
     return self.version == packet.version &&
+            self.type == packet.type &&
             self.publicKeyAlgorithm == packet.publicKeyAlgorithm &&
             self.hashAlgoritm == packet.hashAlgoritm &&
             PGPEqualObjects(self.signedHashValueData, packet.signedHashValueData) &&
             PGPEqualObjects(self.signatureMPIs, packet.signatureMPIs) &&
             PGPEqualObjects(self.hashedSubpackets, packet.hashedSubpackets) &&
-            PGPEqualObjects(self.unhashedSubpackets, packet.unhashedSubpackets);
+            PGPEqualObjects(self.unhashedSubpackets, packet.unhashedSubpackets) &&
+            PGPEqualObjects(self.rawSignatureData, packet.rawSignatureData) &&
+            PGPEqualObjects(self.saltData, packet.saltData);
 }
 
-- (NSUInteger)hash {
+- (NSUInteger)hash __attribute__((no_sanitize("unsigned-integer-overflow"))) {
     NSUInteger prime = 31;
     NSUInteger result = [super hash];
     result = prime * result + self.version;
@@ -101,6 +464,8 @@ NS_ASSUME_NONNULL_BEGIN
     result = prime * result + self.signatureMPIs.hash;
     result = prime * result + self.hashedSubpackets.hash;
     result = prime * result + self.unhashedSubpackets.hash;
+    result = prime * result + self.rawSignatureData.hash;
+    result = prime * result + self.saltData.hash;
     return result;
 }
 
@@ -114,17 +479,77 @@ NS_ASSUME_NONNULL_BEGIN
     duplicate.publicKeyAlgorithm = self.publicKeyAlgorithm;
     duplicate.hashAlgoritm = self.hashAlgoritm;
     duplicate.signedHashValueData = self.signedHashValueData;
-    duplicate.signatureMPIs = [[NSArray alloc] initWithArray:self.signatureMPIs copyItems:YES];
-    duplicate.hashedSubpackets = [[NSArray alloc] initWithArray:self.hashedSubpackets copyItems:YES];
-    duplicate.unhashedSubpackets = [[NSArray alloc] initWithArray:self.unhashedSubpackets copyItems:YES];
+    duplicate.signatureMPIs = [[NSArray alloc] initWithArray:self.signatureMPIs ?: @[] copyItems:YES];
+    duplicate.hashedSubpackets = [[NSArray alloc] initWithArray:self.hashedSubpackets ?: @[] copyItems:YES];
+    duplicate.unhashedSubpackets = [[NSArray alloc] initWithArray:self.unhashedSubpackets ?: @[] copyItems:YES];
+    duplicate.rawSignatureData = self.rawSignatureData;
+    duplicate.saltData = self.saltData;
+    if (self.rawV6SignedPartData && self.hashedSubpackets == self.rawV6SignedSubpacketsRef) {
+        duplicate.rawV6SignedPartData = self.rawV6SignedPartData;
+        duplicate.rawV6SignedSubpacketsRef = duplicate.hashedSubpackets;
+    }
     return duplicate;
 }
 
 #pragma mark - Helper properties
 
+static PGPKeyID * _Nullable PGPKeyIDFromFingerprintSubpacket(PGPSignatureSubpacket * _Nullable fpSubpacket) {
+    NSData *fpData = PGPCast(fpSubpacket.value, NSData);
+    if (!fpData || fpData.length < 9) {
+        return nil;
+    }
+    const uint8_t *bytes = (const uint8_t *)fpData.bytes;
+    if (bytes[0] == 0x06) {
+        if (fpData.length != 33) {
+            return nil;
+        }
+        return [[PGPKeyID alloc] initWithLongKey:[fpData subdataWithRange:NSMakeRange(1, 8)]];
+    }
+    if (bytes[0] == 0x04) {
+        if (fpData.length != 21) {
+            return nil;
+        }
+        return [[PGPKeyID alloc] initWithLongKey:[fpData subdataWithRange:NSMakeRange(fpData.length - 8, 8)]];
+    }
+    return nil;
+}
+
 - (nullable PGPKeyID *)issuerKeyID {
-    let subpacket = [[self subpacketsOfType:PGPSignatureSubpacketTypeIssuerKeyID] firstObject];
-    return PGPCast(subpacket.value, PGPKeyID);
+    if (self.version == 0x06) {
+        // RFC 9580 §5.2.3.35 & §5.2.3.1: v6 Issuer Fingerprint MUST be in hashedSubpackets; last wins.
+        // RFC 9580 §5.2.3.12 forbids Issuer Key ID in v6 signatures.
+        NSData *fp = PGPSignatureHashedV6IssuerFingerprint(self);
+        return fp ? [[PGPKeyID alloc] initWithLongKey:[fp subdataWithRange:NSMakeRange(0, 8)]] : nil;
+    }
+    // RFC 9580 §5.2.3.1 & §5.2.3.35: Prefer hashed Issuer Fingerprint / Issuer Key ID over unhashed; last wins.
+    PGPKeyID *hashedFpKeyID = nil;
+    PGPKeyID *hashedIssuerKeyID = nil;
+    for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+        PGPSignatureSubpacketType st = (PGPSignatureSubpacketType)(sp.type & 0x7F);
+        if (st == PGPSignatureSubpacketTypeIssuerFingerprint) {
+            PGPKeyID *kid = PGPKeyIDFromFingerprintSubpacket(sp);
+            if (kid) { hashedFpKeyID = kid; }
+        } else if (st == PGPSignatureSubpacketTypeIssuerKeyID) {
+            PGPKeyID *kid = PGPCast(sp.value, PGPKeyID);
+            if (kid) { hashedIssuerKeyID = kid; }
+        }
+    }
+    if (hashedFpKeyID) { return hashedFpKeyID; }
+    if (hashedIssuerKeyID) { return hashedIssuerKeyID; }
+
+    PGPKeyID *unhashedFpKeyID = nil;
+    PGPKeyID *unhashedIssuerKeyID = nil;
+    for (PGPSignatureSubpacket *sp in self.unhashedSubpackets) {
+        PGPSignatureSubpacketType st = (PGPSignatureSubpacketType)(sp.type & 0x7F);
+        if (st == PGPSignatureSubpacketTypeIssuerFingerprint) {
+            PGPKeyID *kid = PGPKeyIDFromFingerprintSubpacket(sp);
+            if (kid) { unhashedFpKeyID = kid; }
+        } else if (st == PGPSignatureSubpacketTypeIssuerKeyID) {
+            PGPKeyID *kid = PGPCast(sp.value, PGPKeyID);
+            if (kid) { unhashedIssuerKeyID = kid; }
+        }
+    }
+    return unhashedFpKeyID ?: unhashedIssuerKeyID;
 }
 
 - (NSArray<PGPSignatureSubpacket *> *)subpackets {
@@ -149,20 +574,31 @@ NS_ASSUME_NONNULL_BEGIN
         return nil;
     }
 
-    let _Nullable validityPeriodSubpacket = PGPCast([self subpacketsOfType:PGPSignatureSubpacketTypeSignatureExpirationTime].firstObject, PGPSignatureSubpacket);
+    PGPSignatureSubpacket *validityPeriodSubpacket = nil;
+    for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeSignatureExpirationTime) {
+            validityPeriodSubpacket = sp;
+        }
+    }
     let _Nullable validityPeriod = PGPCast(validityPeriodSubpacket.value, NSNumber);
     if (!validityPeriod || validityPeriod.unsignedIntegerValue == 0) {
         return nil;
     }
 
-    return [creationDate dateByAddingTimeInterval:validityPeriod.unsignedIntegerValue];
+    return [creationDate dateByAddingTimeInterval:(NSTimeInterval)validityPeriod.unsignedIntegerValue];
 }
 
 - (NSTimeInterval)keyExpirationTimeInterval {
-  let _Nullable validityPeriodSubpacket = PGPCast([self subpacketsOfType:PGPSignatureSubpacketTypeKeyExpirationTime].firstObject, PGPSignatureSubpacket);
+  PGPSignatureSubpacket *foundExpiry = nil;
+  for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+      if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeKeyExpirationTime) {
+          foundExpiry = sp;
+      }
+  }
+  let _Nullable validityPeriodSubpacket = foundExpiry;
   let _Nullable validityPeriod = PGPCast(validityPeriodSubpacket.value, NSNumber);
   if (!validityPeriod || validityPeriod.unsignedIntegerValue == 0) {
-    return NSNotFound;
+    return (NSTimeInterval)NSNotFound;
   }
 
   return validityPeriod.doubleValue;
@@ -183,22 +619,40 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 - (nullable NSDate *)creationDate {
-    let creationDateSubpacket = PGPCast([[self subpacketsOfType:PGPSignatureSubpacketTypeSignatureCreationTime] lastObject], PGPSignatureSubpacket);
-    return PGPCast(creationDateSubpacket.value, NSDate);
+    PGPSignatureSubpacket *found = nil;
+    for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeSignatureCreationTime) {
+            found = sp;
+        }
+    }
+    return PGPCast(found.value, NSDate);
 }
 
 - (BOOL)isPrimaryUserID {
-    let primaryUserIDSubpacket = PGPCast([[self subpacketsOfType:PGPSignatureSubpacketTypePrimaryUserID] firstObject], PGPSignatureSubpacket);
-    return PGPCast(primaryUserIDSubpacket.value, NSNumber).boolValue;
+    PGPSignatureSubpacket *found = nil;
+    for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypePrimaryUserID) {
+            found = sp;
+        }
+    }
+    return PGPCast(found.value, NSNumber).boolValue;
+}
+
+static PGPSignatureSubpacket * _Nullable PGPKeyFlagsSubpacketForSignature(PGPSignaturePacket *sig) {
+    PGPSignatureSubpacket *found = nil;
+    for (PGPSignatureSubpacket *sp in sig.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeKeyFlags) {
+            found = sp;
+        }
+    }
+    return found;
 }
 
 - (BOOL)canBeUsedToSign {
-    BOOL result = self.publicKeyAlgorithm != PGPPublicKeyAlgorithmRSAEncryptOnly
-               && self.publicKeyAlgorithm != PGPPublicKeyAlgorithmElgamal
-               && self.publicKeyAlgorithm != PGPPublicKeyAlgorithmECDH;
+    BOOL result = PGPAlgorithmSupportsSigning(self.publicKeyAlgorithm);
 
     if (result) {
-        PGPSignatureSubpacket *subpacket = [[self subpacketsOfType:PGPSignatureSubpacketTypeKeyFlags] firstObject];
+        PGPSignatureSubpacket * _Nullable subpacket = PGPKeyFlagsSubpacketForSignature(self);
         NSArray<NSNumber *> * _Nullable flags = PGPCast(subpacket.value, NSArray);
         if ([flags containsObject:@(PGPSignatureFlagAllowSignData)]) {
             return YES;
@@ -209,7 +663,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)canBeUsedToEncrypt {
     BOOL result = NO;
-    let subpacket = PGPCast([[self subpacketsOfType:PGPSignatureSubpacketTypeKeyFlags] firstObject], PGPSignatureSubpacket);
+    PGPSignatureSubpacket * _Nullable subpacket = PGPKeyFlagsSubpacketForSignature(self);
     if (subpacket != nil) {
       // Check if subpackets allows for encryption
       NSArray<NSNumber *> * _Nullable subpacketFlags = PGPCast(subpacket.value, NSArray);
@@ -217,15 +671,22 @@ NS_ASSUME_NONNULL_BEGIN
           result = YES;
       }
     } else {
-      // Check self flags for whether encryption for main key is allowed (by excluding known sign-only options because it's short list)
-      result = self.publicKeyAlgorithm != PGPPublicKeyAlgorithmRSASignOnly &&
-               self.publicKeyAlgorithm != PGPPublicKeyAlgorithmElgamalEncryptorSign;
-               // While it may be disputable if DSA should be included in the list: It shouldn't - DSA is not sign-only
+      switch (self.publicKeyAlgorithm) {
+          case PGPPublicKeyAlgorithmRSA:
+          case PGPPublicKeyAlgorithmRSAEncryptOnly:
+          case PGPPublicKeyAlgorithmElgamal:
+          case PGPPublicKeyAlgorithmECDH:
+          case PGPPublicKeyAlgorithmX25519:
+          case PGPPublicKeyAlgorithmX448:
+          case PGPPublicKeyAlgorithmMLKEM768_X25519:
+          case PGPPublicKeyAlgorithmMLKEM1024_X448:
+              result = YES;
+              break;
+          default:
+              result = NO;
+              break;
+      }
     }
-
-    result = result && self.publicKeyAlgorithm != PGPPublicKeyAlgorithmRSASignOnly &&
-                       self.publicKeyAlgorithm != PGPPublicKeyAlgorithmElgamalEncryptorSign;
-                       // While it may be disputable if DSA should be included in the list: It shouldn't - DSA is not sign-only
 
     return result;
 }
@@ -247,51 +708,66 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - Build packet
 
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
+    NSData *body = [self buildFullSignatureBodyData];
+    if (!body) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Cannot export incomplete signature packet"}];
+        }
+        return nil;
+    }
     return [PGPPacket buildPacketOfType:self.tag withBody:^NSData * {
-        return [self buildFullSignatureBodyData];
+        return body;
     }];
 }
 
 - (NSData *)buildSignedPart:(NSArray *)hashedSubpackets {
+    if (self.version == 0x06 && hashedSubpackets == self.hashedSubpackets && self.rawV6SignedPartData && self.hashedSubpackets == self.rawV6SignedSubpacketsRef) {
+        uint8_t hdr[4] = {0x06, (uint8_t)self.type, (uint8_t)self.publicKeyAlgorithm, (uint8_t)self.hashAlgoritm};
+        if (self.rawV6SignedPartData.length >= 8 && memcmp(self.rawV6SignedPartData.bytes, hdr, 4) == 0) {
+            BOOL bodiesIntact = YES;
+            for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+                if (!sp.parsedBodyData) { bodiesIntact = NO; break; }
+            }
+            if (bodiesIntact) {
+                return self.rawV6SignedPartData;
+            }
+        }
+    }
     let data = [NSMutableData data];
-
-    // One-octet version number (4).
-    UInt8 exportVersion = 0x04;
+    UInt8 exportVersion = self.version == 0x06 ? 0x06 : 0x04;
     [data appendBytes:&exportVersion length:1];
-
-    // One-octet signature type.
     [data appendBytes:&_type length:1];
-
-    // One-octet public-key algorithm.
     [data appendBytes:&_publicKeyAlgorithm length:1];
-
-    // One-octet hash algorithm.
     [data appendBytes:&_hashAlgoritm length:1];
-
-    // hashed Subpackets
-    [data appendData:[PGPSignaturePacket buildSubpacketsCollectionData:hashedSubpackets]];
-
+    [data appendData:PGPSubpacketsWithVersionLength(hashedSubpackets, exportVersion)];
     return data;
 }
 
 - (nullable NSData *)buildFullSignatureBodyData {
     let data = [NSMutableData data];
-
-    // hashed Subpackets
     let signedPartData = [self buildSignedPart:self.hashedSubpackets];
     [data appendData:signedPartData];
+    [data appendData:PGPSubpacketsWithVersionLength(self.unhashedSubpackets, self.version)];
 
-    // unhashed Subpackets
-    [data appendData:[PGPSignaturePacket buildSubpacketsCollectionData:self.unhashedSubpackets]];
-
-    // signed hash value
     if (!self.signedHashValueData) {
         PGPLogError(@"Missing signed hash for the signature.");
         return nil;
     }
     [data pgp_appendData:self.signedHashValueData];
 
-    // signed PGPMPIdentifierM
+    if (self.version == 0x06) {
+        uint8_t saltLen = (uint8_t)self.saltData.length;
+        [data appendBytes:&saltLen length:1];
+        if (self.saltData) {
+            [data pgp_appendData:self.saltData];
+        }
+    }
+
+    if (self.rawSignatureData != nil) {
+        [data pgp_appendData:self.rawSignatureData];
+        return data;
+    }
+
     if (self.signatureMPIs.count == 0) {
         PGPLogError(@"Missing MPI for the signature.");
         return nil;
@@ -306,30 +782,82 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 - (NSData *)calculateSignedHashForDataToSign:(NSData *)dataToSign {
-    // The concatenation of the data being signed and the signature data
-    // from the version number through the hashed subpacket data (inclusive)
-    // is hashed.
-    // toHash = toSignData + signedPartData + trailerData;
-    let finalToHashData = [NSMutableData dataWithData:dataToSign];
-
-    let signedPartData = [self buildSignedPart:self.hashedSubpackets];
-    [finalToHashData appendData:signedPartData];
-
-    let _Nullable trailerData = [self calculateTrailerFor:signedPartData];
-    [finalToHashData appendData:trailerData];
-
-    // Calculate hash value
-    return [finalToHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
+    NSData *hashInput = [self buildHashInputForDataToSign:dataToSign];
+    return hashInput ? [hashInput pgp_HashedWithAlgorithm:self.hashAlgoritm] : nil;
 }
 
 #pragma mark - Verify
+
+- (BOOL)hasValidEmbeddedPrimaryKeyBindingForSubKeyPacket:(PGPPublicKeyPacket *)subPk primaryPacket:(PGPPublicKeyPacket *)pubPrimary {
+    return [self hasValidEmbeddedPrimaryKeyBindingInBindingSignature:self subKeyPacket:subPk primaryPacket:pubPrimary];
+}
+
+- (BOOL)hasValidEmbeddedPrimaryKeyBindingInBindingSignature:(PGPSignaturePacket *)binding subKeyPacket:(PGPPublicKeyPacket *)subPk primaryPacket:(PGPPublicKeyPacket *)pubPrimary {
+    if (!binding || !subPk || !pubPrimary) {
+        return NO;
+    }
+    // RFC 4880 §5.2.3.26 / RFC 9580 §5.2.3.27 permit EmbeddedSignature in either hashed or unhashed subpackets.
+    for (PGPSignatureSubpacket *sp in binding.subpackets) {
+        if ((sp.type & 0x7F) != PGPSignatureSubpacketTypeEmbeddedSignature) {
+            continue;
+        }
+        PGPSignatureSubpacketEmbeddedSignature *embVal = PGPCast(sp.value, PGPSignatureSubpacketEmbeddedSignature);
+        if (!embVal) {
+            continue;
+        }
+        PGPSignaturePacket *inner = embVal.signaturePacket;
+        if (!inner || inner.type != PGPSignaturePrimaryKeyBinding || inner.version != subPk.version ||
+            inner.publicKeyAlgorithm != subPk.publicKeyAlgorithm || inner.isExpired) {
+            continue;
+        }
+        if (PGPAlgorithmIsPQCSignature(subPk.publicKeyAlgorithm) && ![inner isValidPQCSubkeyBindingHash]) {
+            continue;
+        }
+        NSData *innerToSign = [inner buildPGCDataToSignForType:PGPSignaturePrimaryKeyBinding inputData:nil primaryKeyPacket:pubPrimary subKeyPacket:subPk userID:nil error:nil];
+        if (innerToSign && [inner verifyPGCKeySignatureWithToSignData:innerToSign primaryKeyPacket:subPk]) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 - (BOOL)verifyData:(NSData *)inputData publicKey:(PGPKey *)publicKey error:(NSError * __autoreleasing _Nullable *)error {
     return [self verifyData:inputData publicKey:publicKey userID:nil error:error];
 }
 
 - (BOOL)verifyData:(NSData *)inputData publicKey:(PGPKey *)publicKey userID:(nullable NSString *)userID error:(NSError * __autoreleasing _Nullable *)error {
-    let signingKeyPacket = (PGPPublicKeyPacket *)[publicKey.publicKey signingKeyPacketWithKeyID:self.issuerKeyID];
+    NSData *v6Fp = (self.version == 0x06) ? PGPSignatureHashedV6IssuerFingerprint(self) : nil;
+    PGPKeyID *issuerKeyID = self.issuerKeyID;
+    PGPPublicKeyPacket *signingKeyPacket = (v6Fp || issuerKeyID)
+        ? [publicKey.publicKey authorizedKeyPacketForFingerprint:v6Fp keyID:issuerKeyID usage:PGPKeyUsageSignData referenceDate:self.creationDate error:nil]
+        : nil;
+    if (!signingKeyPacket && (self.rawSignatureData != nil || self.version == 0x06) && !issuerKeyID) {
+        NSMutableArray<PGPPublicKeyPacket *> *candidates = [NSMutableArray array];
+        PGPPublicKeyPacket *primPk = PGPCast(publicKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket);
+        if (primPk && primPk.publicKeyAlgorithm == self.publicKeyAlgorithm && primPk.version == self.version) {
+            [candidates addObject:primPk];
+        }
+        for (PGPPartialSubKey *sub in publicKey.publicKey.subKeys) {
+            PGPPublicKeyPacket *subPk = PGPCast(sub.primaryKeyPacket, PGPPublicKeyPacket);
+            if (subPk && subPk.publicKeyAlgorithm == self.publicKeyAlgorithm && subPk.version == self.version) {
+                [candidates addObject:subPk];
+            }
+        }
+        NSError *lastCandidateError = nil;
+        for (PGPPublicKeyPacket *candidate in candidates) {
+            NSError *candidateErr = nil;
+            if ([self verifyData:inputData publicKey:publicKey signingKeyPacket:candidate userID:userID error:&candidateErr]) {
+                return YES;
+            }
+            if (candidateErr) {
+                lastCandidateError = candidateErr;
+            }
+        }
+        if (error) {
+            *error = lastCandidateError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPublicKeyMissingSigningPacketForSignatureIssuer userInfo:@{ NSLocalizedDescriptionKey: @"Public key is missing signing packet for signature issuer." }];
+        }
+        return NO;
+    }
     if (!signingKeyPacket) {
         if (error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPublicKeyMissingSigningPacketForSignatureIssuer userInfo:@{ NSLocalizedDescriptionKey: @"Public key is missing signing packet for signature issuer." }];
@@ -339,218 +867,220 @@ NS_ASSUME_NONNULL_BEGIN
     return [self verifyData:inputData publicKey:publicKey signingKeyPacket:signingKeyPacket userID:userID error:error];
 }
 
+- (BOOL)prepareV6SigningParametersForSigningKey:(PGPSecretKeyPacket *)signingKey error:(NSError * __autoreleasing _Nullable *)error {
+    NSUInteger saltLen = [PGPCryptoUtils v6SaltSizeOfHashAlgorithm:self.hashAlgoritm];
+    if (saltLen == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported v6 salt hash" }];
+        }
+        return NO;
+    }
+    self.saltData = [PGPCryptoUtils randomData:saltLen];
+    BOOL hasCreationTime = NO;
+    BOOL hasHashedIssuerFp = NO;
+    for (PGPSignatureSubpacket *sp in self.hashedSubpackets) {
+        PGPSignatureSubpacketType st = (PGPSignatureSubpacketType)(sp.type & 0x7F);
+        if (st == PGPSignatureSubpacketTypeSignatureCreationTime) { hasCreationTime = YES; }
+        if (st == PGPSignatureSubpacketTypeIssuerFingerprint) { hasHashedIssuerFp = YES; }
+    }
+    if (!hasCreationTime) {
+        PGPSignatureSubpacket *ctSub = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeSignatureCreationTime andValue:NSDate.date];
+        self.hashedSubpackets = [@[ctSub] arrayByAddingObjectsFromArray:self.hashedSubpackets];
+    }
+    if (!hasHashedIssuerFp) {
+        PGPSignatureSubpacket *fpSub = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerFingerprint andValue:[signingKey.fingerprint exportFingerprintSubpacketData]];
+        self.hashedSubpackets = [self.hashedSubpackets arrayByAddingObject:fpSub];
+    }
+    return YES;
+}
+
 // Opposite to sign, with readed data (not produced)
 - (BOOL)verifyData:(NSData *)inputData publicKey:(PGPKey *)publicKey signingKeyPacket:(PGPPublicKeyPacket *)signingKeyPacket userID:(nullable NSString *)userID error:(NSError * __autoreleasing _Nullable *)error {
-    // no signing packet was found, this we have no valid signature
+    if (!PGPSignatureIssuerFingerprintVersionValid(self)) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Malformed Issuer Fingerprint subpacket version" }];
+        }
+        return NO;
+    }
+    if (PGPSignatureHasUnknownCriticalHashedSubpacket(self)) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature contains an unknown critical hashed subpacket" }];
+        }
+        return NO;
+    }
+    if (!PGPSignatureHasHashedCreationTimeIfV6(self)) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"v6 signature is missing Creation Time in hashed area" }];
+        }
+        return NO;
+    }
+    if (self.type != PGPSignatureBinaryDocument && self.type != PGPSignatureCanonicalTextDocument) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature packet type is not a document signature" }];
+        }
+        return NO;
+    }
     PGPAssertClass(inputData, NSData);
     PGPAssertClass(publicKey, PGPKey);
     PGPAssertClass(signingKeyPacket, PGPPublicKeyPacket);
 
-    if (self.type == PGPSignatureBinaryDocument && inputData.length == 0) {
+    if (signingKeyPacket.publicKeyAlgorithm != self.publicKeyAlgorithm) {
         if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature packet type" }];
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature public key algorithm mismatch" }];
         }
         return NO;
     }
 
-    // 5.2.4.  Computing Signatures
+    if (self.version == 0x06) {
+        NSData *issuerFp = PGPSignatureHashedV6IssuerFingerprint(self);
+        if (issuerFp && !PGPEqualObjects(issuerFp, signingKeyPacket.fingerprint.hashedData)) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"v6 signature Issuer Fingerprint does not match signing key" }];
+            }
+            return NO;
+        }
+    }
 
-    // build toSignData, toSign
-    let toSignData = [self buildDataToSignForType:self.type inputData:inputData key:publicKey subKey:nil userID:userID error:error];
-    if (!toSignData) {
+    BOOL isPQC = [PGPPQCSignatures supportsAlgorithm:signingKeyPacket.publicKeyAlgorithm];
+    BOOL isV6RsaVerify = (!isPQC && self.version == 0x06 && PGPAlgorithmIsRSAForSigning(signingKeyPacket.publicKeyAlgorithm, 0x06));
+    if (isPQC ? (signingKeyPacket.version != self.version) : ((signingKeyPacket.version == 0x06) != (self.version == 0x06))) {
         if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature version does not match signing key version" }];
+        }
+        return NO;
+    }
+    if (!isPQC && self.version != 0x04 && !isV6RsaVerify) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported signature version for verification" }];
+        }
+        return NO;
+    }
+
+    if (isPQC || isV6RsaVerify) {
+        if (![publicKey.publicKey validateKeyPacket:signingKeyPacket forUsage:PGPKeyUsageSignData referenceDate:self.creationDate error:error]) {
+            return NO;
+        }
+        if (self.isExpired) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature has expired" }];
+            }
+            return NO;
+        }
+        if (!PGPHashAllowedForSignature(self.hashAlgoritm, self.publicKeyAlgorithm, self.version)) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Hash algorithm too weak for signature" }];
+            }
+            return NO;
+        }
+    }
+
+    NSData *toSignData = (isPQC || isV6RsaVerify)
+        ? [self buildPGCDataToSignForType:self.type inputData:inputData primaryKeyPacket:PGPCast(publicKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) subKeyPacket:nil userID:userID error:error]
+        : [self buildDataToSignForType:self.type inputData:inputData key:publicKey subKey:nil userID:userID error:error];
+    if (!toSignData) {
+        if (error && !*error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
         }
         return NO;
     }
 
-    /// Calculate hash to compare
-    // signedPartData
-    let signedPartData = [self buildSignedPart:self.hashedSubpackets];
-    // calculate trailer
-    let trailerData = [self calculateTrailerFor:signedPartData];
-
-    // toHash = toSignData + signedPartData + trailerData;
-    let toHashData = [NSMutableData dataWithData:toSignData];
-    [toHashData appendData:signedPartData];
-    [toHashData appendData:trailerData];
-    let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
-
-    // TODO: Investigate how to handle V3 scenario here
-    // check signed hash value, should match
-    if (self.version == 0x04) {
-        // Calculate hash value
-        let calculatedHashValueData = [hashedData subdataWithRange:(NSRange){0, 2}];
-
-        if (!PGPEqualObjects(self.signedHashValueData, calculatedHashValueData)) {
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Verification failed. Signature hash validation failed." }];
-            }
-            return NO;
+    NSData *toHashData = [self buildHashInputForDataToSign:toSignData];
+    NSData *hashedData = toHashData ? [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm] : nil;
+    if (!hashedData || hashedData.length < 2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to compute signature digest" }];
         }
+        return NO;
     }
 
-    switch (signingKeyPacket.publicKeyAlgorithm) {
-        case PGPPublicKeyAlgorithmRSA:
-        case PGPPublicKeyAlgorithmRSASignOnly:
-        case PGPPublicKeyAlgorithmRSAEncryptOnly: {
-            // convert mpi data to binary signature_bn_bin
-            let signatureMPI = [self signatureMPI:PGPMPIdentifierN]; // self.signatureMPIs[0];
-
-            // encoded m value
-            let _Nullable encryptedEmData = [signatureMPI bodyData];
-            // decrypted encoded m value
-            let _Nullable decryptedEmData = [PGPRSA publicDecrypt:encryptedEmData withPublicKeyPacket:signingKeyPacket];
-
-            // calculate EM and compare with decrypted EM. PKCS-emsa Encoded M.
-            let keySize = ([signingKeyPacket publicMPI:PGPMPIdentifierN].bigNum.bitsCount + 7) / 8; // ks;
-            let emData = [PGPPKCSEmsa encode:self.hashAlgoritm message:toHashData encodedMessageLength:keySize error:error];
-            if (!PGPEqualObjects(emData, decryptedEmData)) {
-                if (error) {
-                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"em hash dont match" }];
-                }
-                return NO;
-            }
-        } break;
-        case PGPPublicKeyAlgorithmDSA:{
-            return [PGPDSA verify:hashedData signature:self withPublicKeyPacket:signingKeyPacket error:error];
-        } break;
-        case PGPPublicKeyAlgorithmEdDSA: {
-            let isValid = [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
-            if (!isValid && error && !*error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EdDSA signature" }];
-            }
-            return isValid;
-        } break;
-        case PGPPublicKeyAlgorithmECDH:
-        case PGPPublicKeyAlgorithmElgamal:
-        case PGPPublicKeyAlgorithmECDSA:
-        case PGPPublicKeyAlgorithmElgamalEncryptorSign:
-        case PGPPublicKeyAlgorithmDiffieHellman:
-        case PGPPublicKeyAlgorithmPrivate1:
-        case PGPPublicKeyAlgorithmPrivate2:
-        case PGPPublicKeyAlgorithmPrivate3:
-        case PGPPublicKeyAlgorithmPrivate4:
-        case PGPPublicKeyAlgorithmPrivate5:
-        case PGPPublicKeyAlgorithmPrivate6:
-        case PGPPublicKeyAlgorithmPrivate7:
-        case PGPPublicKeyAlgorithmPrivate8:
-        case PGPPublicKeyAlgorithmPrivate9:
-        case PGPPublicKeyAlgorithmPrivate10:
-        case PGPPublicKeyAlgorithmPrivate11:
-            PGPLogWarning(@"Algorithm %@ is not supported.", @(signingKeyPacket.publicKeyAlgorithm));
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature algorithm is not supported." }];
-            }
-            return NO;
-        break;
-    }
-
-    return YES;
+    return [self verifyCryptographicSignatureWithHashInput:toHashData digest:hashedData publicKeyPacket:signingKeyPacket error:error];
 }
 
 - (BOOL)verifyCertificateSignature:(PGPKey*)publicKey rootCert:(PGPKey*)rootKey userID:(nullable NSString*)userID error:(NSError* __autoreleasing _Nullable*) error {
     PGPAssertClass(publicKey, PGPKey);
     PGPAssertClass(rootKey, PGPKey);
     PGPAssertClass(userID, NSString);
-    
-    let signingKeyPacket = (PGPPublicKeyPacket*)[rootKey.publicKey signingKeyPacketWithKeyID:rootKey.publicKey.keyID];
-    
-    let toSignData = [self buildDataToVerifyForType:self.type key:publicKey userID:userID error:error];
-    if (!toSignData) {
+
+    if (!PGPSignatureIssuerFingerprintVersionValid(self) || PGPSignatureHasUnknownCriticalHashedSubpacket(self) || !PGPSignatureHasHashedCreationTimeIfV6(self)) {
         if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{NSLocalizedDescriptionKey: @"Invalid certification signature subpackets"}];
+        }
+        return NO;
+    }
+
+    BOOL isCertificationType = (self.type == PGPSignatureGenericCertificationUserIDandPublicKey ||
+                                self.type == PGPSignaturePersonalCertificationUserIDandPublicKey ||
+                                self.type == PGPSignatureCasualCertificationUserIDandPublicKey ||
+                                self.type == PGPSignaturePositiveCertificationUserIDandPublicKey);
+    if (!isCertificationType) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{NSLocalizedDescriptionKey: @"Signature packet type is not a User ID certification"}];
+        }
+        return NO;
+    }
+
+    BOOL isPQC = [PGPPQCSignatures supportsAlgorithm:self.publicKeyAlgorithm];
+    BOOL isV6RsaCert = (!isPQC && self.version == 0x06 && PGPAlgorithmIsRSAForSigning(self.publicKeyAlgorithm, 0x06));
+    if (isPQC || isV6RsaCert) {
+        if ((self.version != 0x04 && self.version != 0x06) || userID.length == 0 || self.isExpired || !PGPHashAllowedForSignature(self.hashAlgoritm, self.publicKeyAlgorithm, self.version)) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{NSLocalizedDescriptionKey: @"Invalid certification signature parameters"}];
+            }
+            return NO;
+        }
+    } else if (self.version != 0x04) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported signature version for verification" }];
+        }
+        return NO;
+    }
+
+    NSData *issuerFp = (self.version == 0x06) ? PGPSignatureHashedV6IssuerFingerprint(self) : nil;
+    PGPKeyID *issuerKeyID = self.issuerKeyID;
+    PGPPublicKeyPacket *rootSigner = nil;
+    if (issuerFp || issuerKeyID) {
+        rootSigner = [rootKey.publicKey authorizedKeyPacketForFingerprint:issuerFp keyID:issuerKeyID usage:PGPKeyUsageCertifyKeys referenceDate:self.creationDate error:error];
+    } else {
+        PGPPublicKeyPacket *prim = PGPCast(rootKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket);
+        if (prim && [rootKey.publicKey validateKeyPacket:prim forUsage:PGPKeyUsageCertifyKeys referenceDate:self.creationDate error:error]) {
+            rootSigner = prim;
+        }
+    }
+
+    if (!rootSigner || rootSigner.publicKeyAlgorithm != self.publicKeyAlgorithm ||
+        (isPQC ? (rootSigner.version != self.version) : ((rootSigner.version == 0x06) != (self.version == 0x06)))) {
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Missing or mismatched root certifying key packet." }];
+        }
+        return NO;
+    }
+    if (issuerFp && !PGPEqualObjects(issuerFp, rootSigner.fingerprint.hashedData)) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{NSLocalizedDescriptionKey: @"v6 certification Issuer Fingerprint mismatch"}];
+        }
+        return NO;
+    }
+
+    NSData *toSignData = (isPQC || isV6RsaCert)
+        ? [self buildPGCDataToSignForType:self.type inputData:nil primaryKeyPacket:PGPCast(publicKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) subKeyPacket:nil userID:userID error:error]
+        : [self buildDataToVerifyForType:self.type key:publicKey userID:userID error:error];
+    if (!toSignData) {
+        if (error && !*error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
         }
         return NO;
     }
-    
-    /// Calculate hash to compare
-    // signedPartData
-    let signedPartData = [self buildSignedPart:self.hashedSubpackets];
-    // calculate trailer
-    let trailerData = [self calculateTrailerFor:signedPartData];
-    
-    // toHash = toSignData + signedPartData + trailerData;
-    let toHashData = [NSMutableData dataWithData:toSignData];
-    [toHashData appendData:signedPartData];
-    [toHashData appendData:trailerData];
-    let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
-    
-    // TODO: Investigate how to handle V3 scenario here
-    // check signed hash value, should match
-    if (self.version == 0x04) {
-        // Calculate hash value
-        let calculatedHashValueData = [hashedData subdataWithRange:(NSRange){0, 2}];
-        
-        if (!PGPEqualObjects(self.signedHashValueData, calculatedHashValueData)) {
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Verification failed. Signature hash validation failed." }];
-            }
-            return NO;
+
+    NSData *toHashData = [self buildHashInputForDataToSign:toSignData];
+    NSData *hashedData = toHashData ? [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm] : nil;
+    if (!hashedData || hashedData.length < 2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to compute signature digest" }];
         }
+        return NO;
     }
-    
-    switch (signingKeyPacket.publicKeyAlgorithm) {
-        case PGPPublicKeyAlgorithmRSA:
-        case PGPPublicKeyAlgorithmRSASignOnly:
-        case PGPPublicKeyAlgorithmRSAEncryptOnly: {
-            // convert mpi data to binary signature_bn_bin
-            let signatureMPI = [self signatureMPI:PGPMPIdentifierN];
-            //let signatureMPI = self.signatureMPIs[0];
-            
-            // encoded m value
-            let _Nullable encryptedEmData = [signatureMPI bodyData];
-            // decrypted encoded m value
-            let _Nullable decryptedEmData = [PGPRSA publicDecrypt:encryptedEmData withPublicKeyPacket:signingKeyPacket];
-            
-            // calculate EM and compare with decrypted EM. PKCS-emsa Encoded M.
-            let keySize = ([signingKeyPacket publicMPI:PGPMPIdentifierN].bigNum.bitsCount + 7) / 8; // ks;
-            let emData = [PGPPKCSEmsa encode:self.hashAlgoritm message:toHashData encodedMessageLength:keySize error:error];
-            if (!PGPEqualObjects(emData, decryptedEmData)) {
-                if (error) {
-                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"em hash dont match" }];
-                }
-                return NO;
-            }
-        } break;
-        case PGPPublicKeyAlgorithmDSA:{
-            return [PGPDSA verify:hashedData signature:self withPublicKeyPacket:signingKeyPacket error:error];
-        } break;
-        case PGPPublicKeyAlgorithmECDSA:
-        case PGPPublicKeyAlgorithmEdDSA: {
-            let isValid = [PGPEC verify:toHashData signature:self withPublicKeyPacket:signingKeyPacket withHashAlgorithm:self.hashAlgoritm];
-            if (!isValid && error && !*error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid EC signature" }];
-            }
-            return isValid;
-        }
-        case PGPPublicKeyAlgorithmElgamal:
-        case PGPPublicKeyAlgorithmECDH:
-        case PGPPublicKeyAlgorithmElgamalEncryptorSign:
-        case PGPPublicKeyAlgorithmDiffieHellman:
-        case PGPPublicKeyAlgorithmPrivate1:
-        case PGPPublicKeyAlgorithmPrivate2:
-        case PGPPublicKeyAlgorithmPrivate3:
-        case PGPPublicKeyAlgorithmPrivate4:
-        case PGPPublicKeyAlgorithmPrivate5:
-        case PGPPublicKeyAlgorithmPrivate6:
-        case PGPPublicKeyAlgorithmPrivate7:
-        case PGPPublicKeyAlgorithmPrivate8:
-        case PGPPublicKeyAlgorithmPrivate9:
-        case PGPPublicKeyAlgorithmPrivate10:
-        case PGPPublicKeyAlgorithmPrivate11:
-            PGPLogWarning(@"Algorithm %@ is not supported.", @(signingKeyPacket.publicKeyAlgorithm));
-            if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature algorithm is not supported." }];
-            }
-            return NO;
-            break;
-    }
-    
-    
-    
-    return YES;
-    
+
+    return [self verifyCryptographicSignatureWithHashInput:toHashData digest:hashedData publicKeyPacket:rootSigner error:error];
 }
 
 
@@ -577,7 +1107,17 @@ NS_ASSUME_NONNULL_BEGIN
 
     PGPAssertClass(key.secretKey.primaryKeyPacket, PGPSecretKeyPacket); // Signing key packet not found
 
-    if (!key.signingSecretKey) {
+    BOOL requiresPrimaryKey = (self.type == PGPSignatureDirectlyOnKey ||
+                               self.type == PGPSignatureSubkeyBinding ||
+                               self.type == PGPSignatureKeyRevocation ||
+                               self.type == PGPSignatureSubkeyRevocation ||
+                               self.type == PGPSignatureCertificationRevocation ||
+                               (self.type >= PGPSignatureGenericCertificationUserIDandPublicKey &&
+                                self.type <= PGPSignaturePositiveCertificationUserIDandPublicKey));
+    PGPSecretKeyPacket * _Nullable resolvedSigningKey = requiresPrimaryKey
+        ? PGPCast(key.secretKey.primaryKeyPacket, PGPSecretKeyPacket)
+        : key.signingSecretKey;
+    if (!resolvedSigningKey) {
         // As of PGP Desktop. The signing signature may be missing.
         PGPLogDebug(@"Missing signature for the secret key %@", key.secretKey.keyID);
         if (error) {
@@ -587,22 +1127,28 @@ NS_ASSUME_NONNULL_BEGIN
     }
 
     // it this is right? set public key algorithm from secret key packet
-    self.publicKeyAlgorithm = key.signingSecretKey.publicKeyAlgorithm;
+    self.publicKeyAlgorithm = resolvedSigningKey.publicKeyAlgorithm;
 
-    if (key.signingSecretKey.isEncryptedWithPassphrase && passphrase && passphrase.length > 0) {
-        NSError *decryptError;
-        // Copy secret key instance, then decrypt on copy, not on the original (do not leave unencrypted instance around)
-        key = [key decryptedWithPassphrase:PGPNN(passphrase) error:&decryptError];
-        //signingKeyPacket = [signingKeyPacket decryptedWithPassphrase:PGPNN(passphrase) error:&decryptError];
-        
-        // When error can be passed back to caller, we want to avoid assertion, since there is no way to
-        // know if packet can be decrypted and it is a typical user error to provide the wrong passhrase.
-        if(key.signingSecretKey == nil && error != nil) {
-            *error = decryptError;
+    if (resolvedSigningKey.isEncryptedWithPassphrase) {
+        if (!passphrase) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseRequired userInfo:@{ NSLocalizedDescriptionKey: @"Passphrase required to unlock signing key" }];
+            }
             return NO;
         }
-        
-        NSAssert(key.signingSecretKey && !decryptError, @"decrypt error %@", decryptError);
+        NSError *decryptError;
+        // Copy secret key instance, then decrypt on copy, not on the original (do not leave unencrypted instance around)
+        key = [key decryptedWithPassphrase:passphrase error:&decryptError];
+        resolvedSigningKey = requiresPrimaryKey
+            ? PGPCast(key.secretKey.primaryKeyPacket, PGPSecretKeyPacket)
+            : key.signingSecretKey;
+
+        if (!resolvedSigningKey || decryptError) {
+            if (error) {
+                *error = decryptError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseInvalid userInfo:@{ NSLocalizedDescriptionKey: @"Failed to unlock signing key" }];
+            }
+            return NO;
+        }
     }
 
     // signed part data
@@ -613,33 +1159,94 @@ NS_ASSUME_NONNULL_BEGIN
         PGPLogDebug(@"Signature without subpackets. Adding minimal set of subpackets.");
     }
 
-    let signedPartData = [self buildSignedPart:self.hashedSubpackets];
-    // calculate trailer
-    let _Nullable trailerData = [self calculateTrailerFor:signedPartData];
+    PGPPublicKeyAlgorithm signingAlg = resolvedSigningKey.publicKeyAlgorithm;
+    if ([PGPPQCSignatures supportsAlgorithm:signingAlg]) {
+        if (resolvedSigningKey.isEncryptedWithPassphrase && !resolvedSigningKey.rawSecretKeyData) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseRequired userInfo:@{NSLocalizedDescriptionKey: @"Passphrase required to unlock signing key"}];
+            }
+            return NO;
+        }
+        if (!PGPHashAllowedForSignature(self.hashAlgoritm, signingAlg, resolvedSigningKey.version)) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Hash algorithm too weak for PQC/Ed25519 signature"}];
+            }
+            return NO;
+        }
+        self.version = resolvedSigningKey.version;
+        self.publicKeyAlgorithm = signingAlg;
+        if (self.version == 0x06 && ![self prepareV6SigningParametersForSigningKey:resolvedSigningKey error:error]) {
+            return NO;
+        }
+        PGPPublicKeyPacket *primaryPub = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(key.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: (PGPPublicKeyPacket *)resolvedSigningKey;
+        PGPPublicKeyPacket *subPub = subKey ? (PGPCast(subKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.publicKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket)) : nil;
+        NSData *rawDataToSign = [self buildPGCDataToSignForType:self.type inputData:inputData primaryKeyPacket:primaryPub subKeyPacket:subPub userID:userID error:error];
+        if (!rawDataToSign) {
+            return NO;
+        }
+        NSData *dataDigest = [self calculateSignedHashForDataToSign:rawDataToSign];
+        if (!dataDigest || dataDigest.length < 2) {
+            if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Failed to compute signature digest"}]; }
+            return NO;
+        }
+        NSData *rawSig = [PGPPQCSignatures signDataDigest:dataDigest secretKeyData:resolvedSigningKey.rawSecretKeyData algorithm:signingAlg error:error];
+        if (!rawSig) {
+            return NO;
+        }
+        self.rawSignatureData = rawSig;
+        self.signatureMPIs = @[];
+        self.signedHashValueData = [dataDigest subdataWithRange:NSMakeRange(0, 2)];
+        if (self.version != 0x06 && self.unhashedSubpackets.count == 0) {
+            PGPSignatureSubpacket *kidSub = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerKeyID andValue:[[PGPKeyID alloc] initWithFingerprint:resolvedSigningKey.fingerprint]];
+            self.unhashedSubpackets = @[kidSub];
+        } else if (!self.unhashedSubpackets) {
+            self.unhashedSubpackets = @[];
+        }
+        return YES;
+    }
 
-    // build toSignData, toSign
-    let _Nullable toSignData = [self buildDataToSignForType:self.type inputData:inputData key:key subKey:subKey userID:userID error:error];
-    if (!toSignData) {
+    BOOL isV6Sign = (resolvedSigningKey.version == 0x06 || self.version == 0x06);
+    if (isV6Sign && (!PGPAlgorithmIsRSAForSigning(signingAlg, 0x06) || resolvedSigningKey.version != 0x06 || !PGPHashAllowedForSignature(self.hashAlgoritm, signingAlg, 0x06))) {
         if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Version 6 non-PQC signature supports only RSA with RFC 9580 allowed hash algorithms" }];
+        }
+        return NO;
+    }
+    self.version = isV6Sign ? 0x06 : 0x04;
+    if (isV6Sign) {
+        self.rawSignatureData = nil;
+        if (![self prepareV6SigningParametersForSigningKey:resolvedSigningKey error:error]) {
+            return NO;
+        }
+    }
+
+    PGPPublicKeyPacket *v6PrimaryPub = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(key.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: (PGPPublicKeyPacket *)resolvedSigningKey;
+    PGPPublicKeyPacket *v6SubPub = subKey ? (PGPCast(subKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.publicKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket)) : nil;
+    let _Nullable toSignData = isV6Sign ? [self buildPGCDataToSignForType:self.type inputData:inputData primaryKeyPacket:v6PrimaryPub subKeyPacket:v6SubPub userID:userID error:error] : [self buildDataToSignForType:self.type inputData:inputData key:key subKey:subKey userID:userID error:error];
+    NSData * _Nullable toHashData = toSignData ? [self buildHashInputForDataToSign:toSignData] : nil;
+    if (!toHashData) {
+        if (error && !*error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Can't sign" }];
         }
         return NO;
     }
-    // toHash = toSignData + signedPartData + trailerData;
-    let toHashData = [NSMutableData dataWithData:toSignData];
-    [toHashData appendData:signedPartData];
-    [toHashData appendData:trailerData];
 
     // == Computing Signatures ==
     // Encrypt hash data Packet signature MPIArray
     switch (self.publicKeyAlgorithm) {
         case PGPPublicKeyAlgorithmRSA:
-        case PGPPublicKeyAlgorithmRSAEncryptOnly:
         case PGPPublicKeyAlgorithmRSASignOnly: {
             // Encrypted m value (PKCS emsa encrypted)
-            let keySize = ([key.signingSecretKey publicMPI:PGPMPIdentifierN].bigNum.bitsCount + 7) / 8; // ks;
-            let em = [PGPPKCSEmsa encode:self.hashAlgoritm message:toHashData encodedMessageLength:keySize error:nil];
-            let encryptedEmData = [PGPRSA privateEncrypt:em withSecretKeyPacket:key.signingSecretKey];
+            let keySize = ([resolvedSigningKey publicMPI:PGPMPIdentifierN].bigNum.bitsCount + 7) / 8; // ks;
+            NSError *emErr = nil;
+            let em = [PGPPKCSEmsa encode:self.hashAlgoritm message:toHashData encodedMessageLength:keySize error:&emErr];
+            if (!em) {
+                if (error) {
+                    *error = emErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"PKCS EMSA encoding failed" }];
+                }
+                return NO;
+            }
+            let encryptedEmData = [PGPRSA privateEncrypt:em withSecretKeyPacket:resolvedSigningKey];
             if (!encryptedEmData) {
                 if (error) {
                     *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Sign Encryption failed" }];
@@ -652,7 +1259,11 @@ NS_ASSUME_NONNULL_BEGIN
         } break;
         case PGPPublicKeyAlgorithmDSA: {
             let hashedData = [toHashData pgp_HashedWithAlgorithm:self.hashAlgoritm];
-            let mpis = [PGPDSA sign:hashedData key:key];
+            PGPKey *dsaKey = requiresPrimaryKey
+                ? [[PGPKey alloc] initWithSecretKey:[[PGPPartialKey alloc] initWithPackets:@[resolvedSigningKey]]
+                                          publicKey:(key.publicKey ? [[PGPPartialKey alloc] initWithPackets:@[key.publicKey.primaryKeyPacket]] : nil)]
+                : key;
+            let mpis = [PGPDSA sign:hashedData key:dsaKey];
             if (mpis.count == 0) {
                 if (error) {
                     *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Sign Encryption failed" }];
@@ -668,7 +1279,11 @@ NS_ASSUME_NONNULL_BEGIN
                 }
                 return NO;
             }
-            let mpis = [PGPEC sign:toHashData key:key withHashAlgorithm:self.hashAlgoritm];
+            PGPKey *edKey = requiresPrimaryKey
+                ? [[PGPKey alloc] initWithSecretKey:[[PGPPartialKey alloc] initWithPackets:@[resolvedSigningKey]]
+                                          publicKey:(key.publicKey ? [[PGPPartialKey alloc] initWithPackets:@[key.publicKey.primaryKeyPacket]] : nil)]
+                : key;
+            let mpis = [PGPEC sign:toHashData key:edKey withHashAlgorithm:self.hashAlgoritm];
             if (mpis.count == 0) {
                 if (error) {
                     *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Sign Encryption failed" }];
@@ -677,11 +1292,23 @@ NS_ASSUME_NONNULL_BEGIN
             }
             self.signatureMPIs = mpis;
         } break;
+        case PGPPublicKeyAlgorithmRSAEncryptOnly:
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamal:
         case PGPPublicKeyAlgorithmECDSA:
         case PGPPublicKeyAlgorithmElgamalEncryptorSign:
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -701,12 +1328,14 @@ NS_ASSUME_NONNULL_BEGIN
         break;
     }
 
-    if (self.unhashedSubpackets.count == 0) {
+    if (self.version != 0x06 && self.unhashedSubpackets.count == 0) {
         // add unhashed PGPSignatureSubpacketTypeIssuer subpacket - REQUIRED
-        let keyid = [[PGPKeyID alloc] initWithFingerprint:key.signingSecretKey.fingerprint];
+        let keyid = [[PGPKeyID alloc] initWithFingerprint:resolvedSigningKey.fingerprint];
         PGPSignatureSubpacket *issuerSubpacket = [[PGPSignatureSubpacket alloc] initWithType:PGPSignatureSubpacketTypeIssuerKeyID andValue:keyid];
         self.unhashedSubpackets = @[issuerSubpacket];
         PGPLogDebug(@"Signature without subpackets. Adding minimal set of subpackets.");
+    } else if (!self.unhashedSubpackets) {
+        self.unhashedSubpackets = @[];
     }
 
     // Checksum
@@ -725,7 +1354,7 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPSignaturePersonalCertificationUserIDandPublicKey: // 0x11
         case PGPSignatureCasualCertificationUserIDandPublicKey: // 0x12
         case PGPSignaturePositiveCertificationUserIDandPublicKey: // 0x13
-        case PGPSignatureCertificationRevocation: // 0x28
+        case PGPSignatureCertificationRevocation: // 0x30
         {
             if (!key.publicKey) {
                 if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing key packet." }]; }
@@ -739,7 +1368,7 @@ NS_ASSUME_NONNULL_BEGIN
             // a key packet with two-octet length.)
             
             PGPPublicKeyPacket *publicKey = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket);
-            let signingKeyData = [publicKey exportKeyPacketOldStyle];
+            let signingKeyData = [publicKey keyHashDataForSignatureVersion:self.version];
             [toSignData appendData:signingKeyData];
             
             if (key.publicKey) {
@@ -788,8 +1417,10 @@ NS_ASSUME_NONNULL_BEGIN
             
         } break;
         default:
-            
-            break;
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported certification signature type." }];
+            }
+            return nil;
     }
     return toSignData;
 }
@@ -806,37 +1437,37 @@ NS_ASSUME_NONNULL_BEGIN
             }
             [toSignData pgp_appendData:inputData];
         } break;
-        case PGPSignatureSubkeyBinding: { // 0x18
+        case PGPSignatureDirectlyOnKey:
+        case PGPSignatureKeyRevocation: { // 0x1F, 0x20
+            PGPPublicKeyPacket *primaryPk = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(key.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: key.signingSecretKey;
+            if (!primaryPk) {
+                if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing key packet." }]; }
+                return nil;
+            }
+            [toSignData appendData:[primaryPk exportKeyPacketOldStyle]];
+        } break;
+        case PGPSignatureSubkeyBinding:
+        case PGPSignaturePrimaryKeyBinding:
+        case PGPSignatureSubkeyRevocation: { // 0x18, 0x19, 0x28
             // the subkey using the same format as the main key (also using 0x99 as the first octet).
-            if (!key.signingSecretKey || !subKey) {
+            PGPPublicKeyPacket *primaryPk = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(key.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: key.signingSecretKey;
+            PGPPublicKeyPacket *subPk = PGPCast(subKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.publicKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(subKey.secretKey.subKeys.firstObject.primaryKeyPacket, PGPPublicKeyPacket);
+            if (!primaryPk || !subPk) {
                 if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing valid key packet." }]; }
                 return nil;
             }
 
-            let signingKeyData = [key.signingSecretKey exportKeyPacketOldStyle];
-            [toSignData appendData:signingKeyData];
-
-            let _Nullable signingSubKeyData = [PGPCast(subKey.publicKey.primaryKeyPacket, PGPPublicKeyPacket) exportKeyPacketOldStyle];
-            PGPAssertClass(signingSubKeyData, NSData);
-            [toSignData pgp_appendData:signingSubKeyData];
-        } break;
-        case PGPSignaturePrimaryKeyBinding: { // 0x19
-            // A primary key binding signature (type 0x19) then hashes
-            if (!key.signingSecretKey) {
-                if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing key packet." }]; }
-                return nil;
-            }
-
-            let signingKeyData = [key.signingSecretKey exportKeyPacketOldStyle];
-            [toSignData appendData:signingKeyData];
+            [toSignData appendData:[primaryPk exportKeyPacketOldStyle]];
+            [toSignData pgp_appendData:[subPk exportKeyPacketOldStyle]];
         } break;
         case PGPSignatureGenericCertificationUserIDandPublicKey: // 0x10
         case PGPSignaturePersonalCertificationUserIDandPublicKey: // 0x11
         case PGPSignatureCasualCertificationUserIDandPublicKey: // 0x12
         case PGPSignaturePositiveCertificationUserIDandPublicKey: // 0x13
-        case PGPSignatureCertificationRevocation: // 0x28
+        case PGPSignatureCertificationRevocation: // 0x30
         {
-            if (!key.signingSecretKey) {
+            PGPPublicKeyPacket *primaryPk = PGPCast(key.publicKey.primaryKeyPacket, PGPPublicKeyPacket) ?: PGPCast(key.secretKey.primaryKeyPacket, PGPPublicKeyPacket) ?: key.signingSecretKey;
+            if (!primaryPk) {
                 if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Missing key packet." }]; }
                 return nil;
             }
@@ -847,7 +1478,7 @@ NS_ASSUME_NONNULL_BEGIN
             // of the key packet. (Note that this is an old-style packet header for
             // a key packet with two-octet length.)
 
-            let signingKeyData = [key.signingSecretKey exportKeyPacketOldStyle];
+            let signingKeyData = [primaryPk exportKeyPacketOldStyle];
             [toSignData appendData:signingKeyData];
 
             if (key.secretKey) {
@@ -900,9 +1531,104 @@ NS_ASSUME_NONNULL_BEGIN
     return toSignData;
 }
 
+
+- (nullable NSData *)buildPGCDataToSignForType:(PGPSignatureType)type inputData:(nullable NSData *)inputData primaryKeyPacket:(nullable PGPPublicKeyPacket *)primaryKeyPacket subKeyPacket:(nullable PGPPublicKeyPacket *)subKeyPacket userID:(nullable NSString *)userID error:(NSError * __autoreleasing _Nullable * _Nullable)error {
+    switch (type) {
+        case PGPSignatureBinaryDocument: {
+            if (!inputData) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Missing input data"}];
+                }
+                return nil;
+            }
+            return inputData;
+        }
+        case PGPSignatureCanonicalTextDocument: {
+            if (!inputData) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Missing text input data"}];
+                }
+                return nil;
+            }
+            if (![[NSString alloc] initWithData:inputData encoding:NSUTF8StringEncoding]) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Text input is not valid UTF-8"}];
+                }
+                return nil;
+            }
+            NSMutableData *normalized = [NSMutableData dataWithCapacity:inputData.length + 16];
+            const uint8_t *bytes = inputData.bytes;
+            for (NSUInteger i = 0; i < inputData.length; i++) {
+                uint8_t b = bytes[i];
+                if (b == '\r' || b == '\n') {
+                    uint8_t crlf[2] = {'\r', '\n'};
+                    [normalized appendBytes:crlf length:2];
+                    if (b == '\r' && i + 1 < inputData.length && bytes[i + 1] == '\n') {
+                        i++;
+                    }
+                } else {
+                    [normalized appendBytes:&b length:1];
+                }
+            }
+            return normalized;
+        }
+        case PGPSignatureDirectlyOnKey:
+        case PGPSignatureKeyRevocation: {
+            if (!primaryKeyPacket) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Missing primary key packet for direct-key signature"}];
+                }
+                return nil;
+            }
+            return [primaryKeyPacket keyHashDataForSignatureVersion:self.version];
+        }
+        case PGPSignatureSubkeyBinding:
+        case PGPSignaturePrimaryKeyBinding:
+        case PGPSignatureSubkeyRevocation: {
+            if (!primaryKeyPacket || !subKeyPacket) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Missing primary or subkey packet for binding signature"}];
+                }
+                return nil;
+            }
+            NSMutableData *out = [NSMutableData dataWithData:[primaryKeyPacket keyHashDataForSignatureVersion:self.version]];
+            [out appendData:[subKeyPacket keyHashDataForSignatureVersion:self.version]];
+            return out;
+        }
+        default: {
+            if ((type >= PGPSignatureGenericCertificationUserIDandPublicKey && type <= PGPSignaturePositiveCertificationUserIDandPublicKey) || type == PGPSignatureCertificationRevocation) {
+                if (!primaryKeyPacket || (type != PGPSignatureCertificationRevocation && userID.length == 0)) {
+                    if (error) {
+                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Missing key or userID for certification signature"}];
+                    }
+                    return nil;
+                }
+                NSMutableData *out = [NSMutableData dataWithData:[primaryKeyPacket keyHashDataForSignatureVersion:self.version]];
+                if (userID.length > 0) {
+                    NSData *uidData = [userID dataUsingEncoding:NSUTF8StringEncoding];
+                    uint8_t tagByte = 0xB4;
+                    [out appendBytes:&tagByte length:1];
+                    uint32_t lenBE = CFSwapInt32HostToBig((uint32_t)uidData.length);
+                    [out appendBytes:&lenBE length:4];
+                    [out appendData:uidData];
+                }
+                return out;
+            }
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Unsupported signature type for raw digest builder"}];
+            }
+            return nil;
+        }
+    }
+}
+
+- (nullable NSData *)computePGCDigestForDataToSign:(NSData *)dataToSign {
+    return [self calculateSignedHashForDataToSign:dataToSign];
+}
+
 - (nullable NSData *)calculateTrailerFor:(NSData *)signedPartData {
-    if (self.version != 0x04) {
-        PGPLogError(@"Unsupported signature version: %@, expected version 4", @(self.version));
+    if (self.version != 0x04 && self.version != 0x06) {
+        PGPLogError(@"Unsupported signature version: %@, expected version 4 or 6", @(self.version));
         return nil;
     }
 
@@ -928,13 +1654,23 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSUInteger)parsePacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
     __unused NSUInteger position = [super parsePacketBody:packetBody error:error];
     NSUInteger startPosition = position;
+    if (position >= packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Empty signature packet body" }];
+        }
+        return packetBody.length;
+    }
 
     UInt8 parsedVersion = 0;
     // One-octet version number.
     [packetBody getBytes:&parsedVersion range:(NSRange){position, 1}];
     position = position + 1;
 
+    self.version = parsedVersion;
     switch (parsedVersion) {
+        case 0x06:
+            position = [self parseV6PacketBody:packetBody error:error];
+            break;
         case 0x04:
             position = [self parseV4PacketBody:packetBody error:error];
             break;
@@ -942,9 +1678,8 @@ NS_ASSUME_NONNULL_BEGIN
             position = [self parseV3PacketBody:packetBody error:error];
             break;
         default:
-            NSAssert(true, @"Unsupported signature packet version");
             if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Signature version %@ is supported at the moment", @(parsedVersion)] }];
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Signature version %@ is not supported at the moment", @(parsedVersion)] }];
             }
             return startPosition + packetBody.length;
             break;
@@ -957,6 +1692,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSUInteger)parseV3PacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
     PGPAssertClass(packetBody, NSData);
     NSUInteger position = [super parsePacketBody:packetBody error:error];
+    if (packetBody.length - position < 19) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v3 signature packet" }];
+        }
+        return packetBody.length;
+    }
 
     // V3
     // One-octet version number (3).
@@ -975,7 +1716,12 @@ NS_ASSUME_NONNULL_BEGIN
     UInt8 parsedLength = 0;
     [packetBody getBytes:&parsedLength range:(NSRange){position, 1}];
     position = position + 1;
-    NSAssert(parsedLength == 5, @"Invalid signature data");
+    if (parsedLength != 5) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Invalid v3 signature hashed material length" }];
+        }
+        return packetBody.length;
+    }
 
     // One-octet signature type.
     [packetBody getBytes:&_type range:(NSRange){position, 1}];
@@ -1030,7 +1776,10 @@ NS_ASSUME_NONNULL_BEGIN
             self.signatureMPIs = @[mpiR, mpiS];
         } break;
         case PGPPublicKeyAlgorithmEdDSA: {
-            NSAssert(NO, @"A version 3 signature MUST NOT be created and MUST NOT be used with EdDSA");
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Version 3 signature must not be used with EdDSA" }];
+            }
+            return packetBody.length;
         } break;
         case PGPPublicKeyAlgorithmElgamalEncryptorSign: {
             // MPI of Elgamal (Diffie-Hellman) value g**k mod p.
@@ -1046,6 +1795,17 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamal: // encrypt only. ignore.
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -1072,10 +1832,156 @@ NS_ASSUME_NONNULL_BEGIN
     return position;
 }
 
+
+- (NSUInteger)parseV6PacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
+    NSUInteger position = 4;
+    if (packetBody.length < 8) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v6 signature header"}];
+        }
+        return packetBody.length;
+    }
+    _version = 0x06;
+    self.version = 0x06;
+    [packetBody getBytes:&_type range:(NSRange){1, 1}];
+    [packetBody getBytes:&_publicKeyAlgorithm range:(NSRange){2, 1}];
+    [packetBody getBytes:&_hashAlgoritm range:(NSRange){3, 1}];
+
+    BOOL forbiddenV6SigAlg = (_publicKeyAlgorithm == PGPPublicKeyAlgorithmRSAEncryptOnly ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmRSASignOnly ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmElgamal ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmDSA ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmECDH ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmElgamalEncryptorSign ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmDiffieHellman ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmEdDSA ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmX25519 ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmX448 ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM768_X25519 ||
+                              _publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM1024_X448);
+    if (forbiddenV6SigAlg) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Forbidden legacy or encryption-only algorithm in v6 signature packet (RFC 9580)"}];
+        }
+        return packetBody.length;
+    }
+
+    uint32_t hashedBE = 0;
+    memcpy(&hashedBE, (const uint8_t *)packetBody.bytes + position, 4);
+    NSUInteger hashedCount = CFSwapInt32BigToHost(hashedBE);
+    position += 4;
+    if (position + hashedCount > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 hashed subpacket length"}];
+        }
+        return packetBody.length;
+    }
+    NSData *hsData = [packetBody subdataWithRange:NSMakeRange(position, hashedCount)];
+    NSArray<PGPSignatureSubpacket *> *strictHashed = PGPStrictParseV6SubpacketArray(hsData);
+    if (!strictHashed) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 hashed subpacket data"}];
+        }
+        return packetBody.length;
+    }
+    self.hashedSubpackets = strictHashed;
+    self.rawV6SignedPartData = [packetBody subdataWithRange:NSMakeRange(0, position + hashedCount)];
+    self.rawV6SignedSubpacketsRef = self.hashedSubpackets;
+    position += hashedCount;
+
+    if (position + 4 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v6 unhashed length"}];
+        }
+        return packetBody.length;
+    }
+    uint32_t unhashedBE = 0;
+    memcpy(&unhashedBE, (const uint8_t *)packetBody.bytes + position, 4);
+    NSUInteger unhashedCount = CFSwapInt32BigToHost(unhashedBE);
+    position += 4;
+    if (position + unhashedCount > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 unhashed subpacket length"}];
+        }
+        return packetBody.length;
+    }
+    if (unhashedCount > 0) {
+        NSData *usData = [packetBody subdataWithRange:NSMakeRange(position, unhashedCount)];
+        NSArray<PGPSignatureSubpacket *> *strictUnhashed = PGPStrictParseV6SubpacketArray(usData);
+        if (!strictUnhashed) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 unhashed subpacket data"}];
+            }
+            return packetBody.length;
+        }
+        self.unhashedSubpackets = strictUnhashed;
+    } else {
+        self.unhashedSubpackets = @[];
+    }
+    position += unhashedCount;
+
+    if (position + 3 > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v6 signature salt header"}];
+        }
+        return packetBody.length;
+    }
+    self.signedHashValueData = [packetBody subdataWithRange:NSMakeRange(position, 2)];
+    position += 2;
+
+    uint8_t saltSize = 0;
+    [packetBody getBytes:&saltSize range:(NSRange){position, 1}];
+    position += 1;
+    NSUInteger expectedSalt = [PGPCryptoUtils v6SaltSizeOfHashAlgorithm:self.hashAlgoritm];
+    if (expectedSalt == 0 || saltSize != expectedSalt || position + saltSize > packetBody.length) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 signature salt size"}];
+        }
+        return packetBody.length;
+    }
+    self.saltData = [packetBody subdataWithRange:NSMakeRange(position, saltSize)];
+    position += saltSize;
+
+    if (PGPAlgorithmIsRSAForSigning(self.publicKeyAlgorithm, 0x06)) {
+        const uint8_t *sb = (const uint8_t *)packetBody.bytes;
+        if (position + 2 > packetBody.length) {
+            if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Truncated v6 RSA signature MPI"}]; }
+            return packetBody.length;
+        }
+        uint16_t bitsBE = 0;
+        memcpy(&bitsBE, sb + position, 2);
+        NSUInteger mpiBytes = (CFSwapInt16BigToHost(bitsBE) + 7) / 8;
+        if (position + 2 + mpiBytes != packetBody.length) {
+            if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 RSA signature MPI length"}]; }
+            return packetBody.length;
+        }
+        PGPMPI *mpiSig = [[PGPMPI alloc] initWithMPIData:packetBody identifier:PGPMPIdentifierN atPosition:position];
+        self.signatureMPIs = @[mpiSig];
+        self.rawSignatureData = nil;
+        return packetBody.length;
+    }
+
+    self.rawSignatureData = [packetBody subdataWithRange:NSMakeRange(position, packetBody.length - position)];
+    self.signatureMPIs = @[];
+    NSUInteger fixedSigLen = [self.class fixedSignatureLengthForAlgorithm:self.publicKeyAlgorithm];
+    if (fixedSigLen > 0 && self.rawSignatureData.length != fixedSigLen) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v6 signature octet length"}];
+        }
+    }
+    return packetBody.length;
+}
+
 - (NSUInteger)parseV4PacketBody:(NSData *)packetBody error:(NSError * __autoreleasing _Nullable *)error {
     PGPAssertClass(packetBody, NSData);
 
     NSUInteger position = [super parsePacketBody:packetBody error:error];
+    if (packetBody.length - position < 6) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v4 signature packet" }];
+        }
+        return packetBody.length;
+    }
 
     // A V4 signature hashes the packet body
     // starting from its first field, the version number, through the end
@@ -1104,6 +2010,14 @@ NS_ASSUME_NONNULL_BEGIN
     // One-octet public-key algorithm.
     [packetBody getBytes:&_publicKeyAlgorithm range:(NSRange){position, 1}];
     position = position + 1;
+    if (_publicKeyAlgorithm == PGPPublicKeyAlgorithmMLDSA65_Ed25519 || _publicKeyAlgorithm == PGPPublicKeyAlgorithmMLDSA87_Ed448 ||
+        _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA128s || _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA128f ||
+        _publicKeyAlgorithm == PGPPublicKeyAlgorithmSLHDSA256s) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"RFC 9980 composite/SLH-DSA signature algorithms require v6 signatures"}];
+        }
+        return position;
+    }
 
     // One-octet hash algorithm.
     [packetBody getBytes:&_hashAlgoritm range:(NSRange){position, 1}];
@@ -1118,6 +2032,12 @@ NS_ASSUME_NONNULL_BEGIN
     // Hashed subpacket data set (zero or more subpackets)
     NSData *hashedSubpacketsData = nil;
     if (hashedOctetCount > 0) {
+        if (hashedOctetCount > packetBody.length - position) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v4 hashed subpackets" }];
+            }
+            return packetBody.length;
+        }
         hashedSubpacketsData = [packetBody subdataWithRange:(NSRange){position, hashedOctetCount}];
         position = position + hashedOctetCount;
 
@@ -1137,6 +2057,12 @@ NS_ASSUME_NONNULL_BEGIN
         self.hashedSubpackets = hashedSubpackets;
     }
 
+    if (packetBody.length - position < 2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v4 unhashed subpacket count" }];
+        }
+        return packetBody.length;
+    }
     // Two-octet scalar octet count for the following unhashed subpacket
     UInt16 unhashedOctetCount = 0;
     [packetBody getBytes:&unhashedOctetCount range:(NSRange){position, 2}];
@@ -1146,6 +2072,12 @@ NS_ASSUME_NONNULL_BEGIN
     // Unhashed subpacket data set (zero or more subpackets)
     NSData *unhashedSubpacketsData = nil;
     if (unhashedOctetCount > 0) {
+        if (unhashedOctetCount > packetBody.length - position) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v4 unhashed subpackets" }];
+            }
+            return packetBody.length;
+        }
         unhashedSubpacketsData = [packetBody subdataWithRange:(NSRange){position, unhashedOctetCount}];
         position = position + unhashedOctetCount;
 
@@ -1166,6 +2098,12 @@ NS_ASSUME_NONNULL_BEGIN
         self.unhashedSubpackets = unhashedSubpackets;
     }
 
+    if (packetBody.length - position < 2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated v4 signature hash prefix" }];
+        }
+        return packetBody.length;
+    }
     // Two-octet field holding the left 16 bits of the signed hash value.
     self.signedHashValueData = [packetBody subdataWithRange:(NSRange){position, 2}];
 
@@ -1173,6 +2111,20 @@ NS_ASSUME_NONNULL_BEGIN
 
     // 5.2.2. One or more multiprecision integers comprising the signature. This portion is algorithm specific
     // Signature
+    NSUInteger fixedSigLenV4 = [self.class fixedSignatureLengthForAlgorithm:self.publicKeyAlgorithm];
+    if (fixedSigLenV4 > 0) {
+        NSUInteger rem = packetBody.length - MIN(position, packetBody.length);
+        if (rem != fixedSigLenV4) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Invalid v4 fixed signature length"}];
+            }
+            return packetBody.length;
+        }
+        self.rawSignatureData = [packetBody subdataWithRange:NSMakeRange(position, rem)];
+        self.signatureMPIs = @[];
+        return packetBody.length;
+    }
+
     switch (_publicKeyAlgorithm) {
         case PGPPublicKeyAlgorithmRSA:
         case PGPPublicKeyAlgorithmRSAEncryptOnly:
@@ -1221,6 +2173,17 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPPublicKeyAlgorithmECDH:
         case PGPPublicKeyAlgorithmElgamal: // encrypt only. ignore.
         case PGPPublicKeyAlgorithmDiffieHellman:
+        case PGPPublicKeyAlgorithmX25519:
+        case PGPPublicKeyAlgorithmX448:
+        case PGPPublicKeyAlgorithmEd25519:
+        case PGPPublicKeyAlgorithmEd448:
+        case PGPPublicKeyAlgorithmMLDSA65_Ed25519:
+        case PGPPublicKeyAlgorithmMLDSA87_Ed448:
+        case PGPPublicKeyAlgorithmSLHDSA128s:
+        case PGPPublicKeyAlgorithmSLHDSA128f:
+        case PGPPublicKeyAlgorithmSLHDSA256s:
+        case PGPPublicKeyAlgorithmMLKEM768_X25519:
+        case PGPPublicKeyAlgorithmMLKEM1024_X448:
         case PGPPublicKeyAlgorithmPrivate1:
         case PGPPublicKeyAlgorithmPrivate2:
         case PGPPublicKeyAlgorithmPrivate3:
@@ -1245,12 +2208,19 @@ NS_ASSUME_NONNULL_BEGIN
 // This is because subpacket length is unknow and header need to be found first
 // then subpacket can be parsed
 + (nullable PGPSignatureSubpacket *)getSubpacketStartingAtPosition:(NSUInteger)subpacketsPosition fromData:(NSData *)subpacketsData {
+    if (subpacketsPosition >= subpacketsData.length) {
+        return nil;
+    }
     let headerRange = (NSRange){subpacketsPosition, MIN((NSUInteger)6, subpacketsData.length - subpacketsPosition)}; // up to 5+1 octets
     let guessHeaderData = [subpacketsData subdataWithRange:headerRange]; // this is "may be" header to be parsed
     let subpacketHeader = [PGPSignatureSubpacket subpacketHeaderFromData:guessHeaderData];
 
-    if (subpacketHeader.bodyLength == 0) {
+    if (!subpacketHeader || subpacketHeader.headerLength == 0 || subpacketHeader.bodyLength == NSNotFound) {
         // missing body, ignore.
+        return nil;
+    }
+    if (subpacketHeader.headerLength > subpacketsData.length - subpacketsPosition ||
+        subpacketHeader.bodyLength > subpacketsData.length - subpacketsPosition - subpacketHeader.headerLength) {
         return nil;
     }
 

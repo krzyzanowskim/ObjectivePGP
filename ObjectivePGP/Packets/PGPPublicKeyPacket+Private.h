@@ -22,6 +22,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<PGPMPI *> *publicMPIs;
 @property (nonatomic, nullable) PGPCurveOID *curveOID; // Available for ECC key
 @property (nonatomic, nullable) PGPCurveKDFParameters *curveKDFParameters; // Available for ECC key
+@property (nonatomic, copy, nullable) NSData *rawPublicKeyData;
+
++ (NSUInteger)fixedPublicKeyLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg;
++ (NSUInteger)fixedSecretKeyLengthForAlgorithm:(PGPPublicKeyAlgorithm)alg;
+- (NSData *)exportV6KeyHashData;
+- (NSData *)keyHashDataForSignatureVersion:(UInt8)signatureVersion;
 @end
 
 NS_ASSUME_NONNULL_END

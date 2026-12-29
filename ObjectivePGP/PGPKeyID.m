@@ -36,10 +36,14 @@ NS_ASSUME_NONNULL_BEGIN
     return self;
 }
 
-- (instancetype)initWithFingerprint:(PGPFingerprint *)fingerprint {
+- (nullable instancetype)initWithFingerprint:(PGPFingerprint *)fingerprint {
     PGPAssertClass(fingerprint, PGPFingerprint);
     PGPAssertClass(fingerprint.hashedData, NSData);
-    return ((self = [self initWithLongKey:[fingerprint.hashedData subdataWithRange:(NSRange){fingerprint.hashLength - 8, 8}]]));
+    if (fingerprint.hashLength < 8) {
+        return nil;
+    }
+    NSRange keyIDRange = fingerprint.version == 6 ? (NSRange){0, 8} : (NSRange){fingerprint.hashLength - 8, 8};
+    return ((self = [self initWithLongKey:[fingerprint.hashedData subdataWithRange:keyIDRange]]));
 }
 
 - (NSString *)description {
@@ -68,6 +72,18 @@ NS_ASSUME_NONNULL_BEGIN
         [sbuf appendFormat:@"%02X", (unsigned int)buf[i]];
     }
     return sbuf;
+}
+
+- (BOOL)isWildcard {
+    if (self.longKey.length != 8) {
+        return NO;
+    }
+    const uint8_t *bytes = (const uint8_t *)self.longKey.bytes;
+    uint8_t acc = 0;
+    for (NSUInteger i = 0; i < 8; i++) {
+        acc |= bytes[i];
+    }
+    return acc == 0;
 }
 
 #pragma mark - isEqual

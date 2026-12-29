@@ -102,7 +102,7 @@ NS_ASSUME_NONNULL_BEGIN
     });
 }
 
-- (NSData *)pgp_HashedWithAlgorithm:(PGPHashAlgorithm)hashAlgorithm {
+- (nullable NSData *)pgp_HashedWithAlgorithm:(PGPHashAlgorithm)hashAlgorithm {
     return PGPCalculateHash(hashAlgorithm, ^(void (^update)(const void *, int)) {
         update(self.bytes, (int)self.length);
     });

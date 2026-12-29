@@ -17,13 +17,16 @@
 #import "PGPS2K.h"
 #import "PGPModificationDetectionCodePacket.h"
 #import "PGPOnePassSignaturePacket.h"
+#import "PGPPacket.h"
 #import "PGPPacketFactory.h"
 #import "PGPPartialKey.h"
+#import "PGPPartialKey+Private.h"
 #import "PGPPublicKeyEncryptedSessionKeyPacket.h"
 #import "PGPSymetricKeyEncryptedSessionKeyPacket.h"
 #import "PGPPublicKeyPacket.h"
 #import "PGPSecretKeyPacket.h"
 #import "PGPSignaturePacket.h"
+#import "PGPSignaturePacket+Private.h"
 #import "PGPPartialSubKey.h"
 #import "PGPSymmetricallyEncryptedDataPacket.h"
 #import "PGPSymmetricallyEncryptedIntegrityProtectedDataPacket.h"
@@ -38,8 +41,16 @@
 #import "PGPLogging.h"
 #import "PGPMacros+Private.h"
 #import "PGPUser+Private.h"
+#import <openssl/crypto.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+static void PGPCleanseIfMutable(NSData * _Nullable data) {
+    if ([data isKindOfClass:NSMutableData.class] && data.length > 0) {
+        NSMutableData *m = (NSMutableData *)data;
+        OPENSSL_cleanse(m.mutableBytes, m.length);
+    }
+}
 
 @interface ObjectivePGP ()
 + (nullable NSData *)decryptData:(NSData *)data
@@ -52,6 +63,28 @@ NS_ASSUME_NONNULL_BEGIN
                  decryptionError:(NSError * __autoreleasing _Nullable *)decryptionError;
 + (PGPVerification *)verifyPackets:(NSArray *)accumulatedPackets usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock;
 @end
+
+static void PGPUpdateLastESKError(NSError * __strong *slot, NSError * _Nullable candidate) {
+    if (!candidate) {
+        return;
+    }
+    NSError *cur = *slot;
+    if (!cur) {
+        *slot = candidate;
+        return;
+    }
+    if (cur.code == PGPErrorPassphraseInvalid) {
+        return;
+    }
+    if (candidate.code == PGPErrorPassphraseInvalid) {
+        *slot = candidate;
+        return;
+    }
+    if (cur.code == PGPErrorPassphraseRequired && candidate.code != PGPErrorPassphraseRequired) {
+        return;
+    }
+    *slot = candidate;
+}
 
 @implementation ObjectivePGP
 
@@ -202,156 +235,468 @@ NS_ASSUME_NONNULL_BEGIN
     return plaintextData;
 }
 
-// Decrypt packets. Passphrase may be related to the key or to the symmetric encrypted message (no key in that keys)
-+ (nullable NSArray<PGPPacket *> *)decryptPacketsIfNeeded:(NSArray<PGPPacket *> *)encryptedPackets usingKeys:(NSArray<PGPKey *> *)keys passphrase:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock error:(NSError * __autoreleasing _Nullable *)error {
-    // If the Symmetrically Encrypted Data packet is preceded by one or
-    // more Symmetric-Key Encrypted Session Key packets, each specifies a
-    // passphrase that may be used to decrypt the message.  This allows a
-    // message to be encrypted to a number of public keys, and also to one
-    // or more passphrases.
-    PGPSymmetricAlgorithm sessionKeyAlgorithm = PGPSymmetricPlaintext;
-    let packets = [NSMutableArray arrayWithArray:encryptedPackets];
++ (nullable NSData *)unwrapSessionKeyFromPKESK:(PGPPublicKeyEncryptedSessionKeyPacket *)pkESKPacket
+                                 seipdV2Cipher:(PGPSymmetricAlgorithm)seipdV2CipherAlg
+                                     usingKeys:(NSArray<PGPKey *> *)keys
+                                    passphrase:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock
+                                  algorithmOut:(PGPSymmetricAlgorithm *)algorithmOut
+                                     lastError:(NSError * __strong *)lastError {
+    BOOL isWildcardV3 = (pkESKPacket.version == 3 && pkESKPacket.keyID.isWildcard);
+    PGPKey *matchedKey = (pkESKPacket.keyID && !isWildcardV3) ? [PGPKeyring findKeyWithKeyID:pkESKPacket.keyID type:PGPKeyTypeSecret in:keys] : nil;
 
-    // 1. search for valid and known (do I have specified key?) ESK
-    id <PGPEncryptedSessionKeyPacketProtocol> _Nullable eskPacket = nil;
-    NSData * _Nullable sessionKeyData = nil;
-
-    // Resolve session key: PGPSymetricKeyEncryptedSessionKeyPacket and/or PGPPublicKeyEncryptedSessionKeyPacket is expected
-    for (PGPPacket *packet in packets) {
-        if (packet.tag == PGPSymetricKeyEncryptedSessionKeyPacketTag) {
-            let sESKPacket = PGPCast(packet, PGPSymetricKeyEncryptedSessionKeyPacket);
-            sessionKeyAlgorithm = sESKPacket.symmetricAlgorithm;
-            sessionKeyData = sESKPacket.encryptedSessionKey;
-
-            // The S2K algorithm applied to the passphrase produces the session key for decrypting the file
-            let passphrase = passphraseBlock ? passphraseBlock(nil) : nil;
-            if (passphrase && !sESKPacket.encryptedSessionKey) {
-                sessionKeyData = [sESKPacket.s2k produceSessionKeyWithPassphrase:passphrase symmetricAlgorithm:sESKPacket.symmetricAlgorithm];
+    NSMutableArray<PGPKey *> *candidateKeys = [NSMutableArray array];
+    if (matchedKey && matchedKey.secretKey) {
+        [candidateKeys addObject:matchedKey];
+    }
+    if (pkESKPacket.version == 6 || isWildcardV3) {
+        for (PGPKey *k in keys) {
+            if (k.secretKey && ![candidateKeys containsObject:k]) {
+                [candidateKeys addObject:k];
             }
-
-            eskPacket = sESKPacket;
-        }
-
-        if (packet.tag == PGPPublicKeyEncryptedSessionKeyPacketTag) {
-            let pkESKPacket = PGPCast(packet, PGPPublicKeyEncryptedSessionKeyPacket);
-            let decryptionKey = [PGPKeyring findKeyWithKeyID:pkESKPacket.keyID type:PGPKeyTypeSecret in:keys];
-            if (!decryptionKey.secretKey) {
-                // Can't proceed with this packet, but there may be other valid packet.
-                continue;
-            }
-
-            // Found (match) secret key is used to decrypt
-            var decryptionSecretKeyPacket = PGPCast([decryptionKey.secretKey decryptionPacketForKeyID:pkESKPacket.keyID error:error], PGPSecretKeyPacket);
-            if (!decryptionSecretKeyPacket) {
-                // Can't proceed with this packet, but there may be other valid packet.
-                continue;
-            } else if (decryptionKey.isEncryptedWithPassword) {
-                // decrypt key with passphrase if encrypted
-                let passphrase = passphraseBlock ? passphraseBlock(decryptionKey) : nil;
-                if (!passphrase) {
-                    // This is the match but can't proceed with this packet due to missing passphrase.
-                    if (error) {
-                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseRequired userInfo:@{ NSLocalizedDescriptionKey: @"Unable to decrypt with the encrypted key. Decrypt key first." }];
-                    }
-                    PGPLogWarning(@"Can't use key \"%@\". Passphrase is required to decrypt.", decryptionSecretKeyPacket.fingerprint);
-                    return nil;
-                }
-
-                decryptionSecretKeyPacket = [decryptionSecretKeyPacket decryptedWithPassphrase:passphrase error:error];
-                if (!decryptionSecretKeyPacket || (error && *error)) {
-                    PGPLogWarning(@"Can't use key \"%@\".", decryptionKey.secretKey.fingerprint);
-                    decryptionSecretKeyPacket = nil;
-                    continue;
-                }
-            }
-            eskPacket = pkESKPacket;
-
-            sessionKeyData = [pkESKPacket decryptSessionKeyData:PGPNN(decryptionSecretKeyPacket) sessionKeyAlgorithm:&sessionKeyAlgorithm error:error];
-            NSAssert(sessionKeyAlgorithm < PGPSymmetricMax, @"Invalid session key algorithm");
         }
     }
 
-    if (error && *error) {
+    // Collect (candidateKey, secretPacket) pairs across all candidate keys and try unencrypted ones first globally.
+    NSMutableArray<NSArray *> *candidatePairs = [NSMutableArray array];
+    for (PGPKey *candidate in candidateKeys) {
+        NSMutableArray<PGPSecretKeyPacket *> *rawCandidates = [NSMutableArray array];
+        if (pkESKPacket.version == 6) {
+            [rawCandidates addObjectsFromArray:[candidate.secretKey decryptionPacketsMatchingFingerprint:pkESKPacket.recipientFingerprintData keyVersion:pkESKPacket.recipientKeyVersion]];
+        } else if (isWildcardV3) {
+            [rawCandidates addObjectsFromArray:[candidate.secretKey decryptionPacketsMatchingFingerprint:nil keyVersion:0]];
+        } else if (pkESKPacket.keyID) {
+            NSError *lookupErr = nil;
+            PGPSecretKeyPacket *byID = [candidate.secretKey decryptionPacketForKeyID:pkESKPacket.keyID error:&lookupErr];
+            if (byID) {
+                [rawCandidates addObject:byID];
+            }
+        }
+
+        for (PGPSecretKeyPacket *sp in rawCandidates) {
+            if (sp.publicKeyAlgorithm != pkESKPacket.publicKeyAlgorithm) { continue; }
+            if (pkESKPacket.version == 6 && sp.version != 0x04 && sp.version != 0x06) { continue; }
+            [candidatePairs addObject:@[candidate, sp]];
+        }
+    }
+    [candidatePairs sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+        PGPSecretKeyPacket *pa = a[1];
+        PGPSecretKeyPacket *pb = b[1];
+        return (NSInteger)pa.isEncryptedWithPassphrase - (NSInteger)pb.isEncryptedWithPassphrase;
+    }];
+
+    NSMapTable<PGPKey *, id> *cachedPassphrases = [NSMapTable strongToStrongObjectsMapTable];
+    for (NSArray *pair in candidatePairs) {
+        PGPKey *candidate = pair[0];
+        PGPSecretKeyPacket *secPacket = pair[1];
+        PGPSecretKeyPacket *usableSec = secPacket;
+        if (secPacket.isEncryptedWithPassphrase) {
+            id cached = [cachedPassphrases objectForKey:candidate];
+            if (!cached) {
+                NSString *fetched = passphraseBlock ? passphraseBlock(candidate) : nil;
+                cached = fetched ?: [NSNull null];
+                [cachedPassphrases setObject:cached forKey:candidate];
+            }
+            NSString *pass = (cached == [NSNull null]) ? nil : (NSString *)cached;
+            if (!pass) {
+                PGPUpdateLastESKError(lastError, [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseRequired userInfo:@{NSLocalizedDescriptionKey: @"Unable to decrypt with the encrypted key. Passphrase is required."}]);
+                continue;
+            }
+            NSError *passErr = nil;
+            usableSec = [secPacket decryptedWithPassphrase:pass error:&passErr];
+            if (!usableSec) {
+                PGPUpdateLastESKError(lastError, passErr);
+                continue;
+            }
+        }
+
+        PGPSymmetricAlgorithm candidateAlg = PGPSymmetricPlaintext;
+        NSError *decErr = nil;
+        NSData *candidateSessionKey = [pkESKPacket decryptSessionKeyData:usableSec sessionKeyAlgorithm:&candidateAlg error:&decErr];
+        if (!candidateSessionKey || decErr || candidateAlg >= PGPSymmetricMax) {
+            PGPUpdateLastESKError(lastError, decErr);
+            continue;
+        }
+        PGPSymmetricAlgorithm resolvedAlg = candidateAlg;
+        if (pkESKPacket.version == 6 && seipdV2CipherAlg != PGPSymmetricPlaintext) {
+            NSUInteger expectedLen = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:seipdV2CipherAlg];
+            if (expectedLen == 0 || expectedLen == NSNotFound || candidateSessionKey.length != expectedLen) {
+                PGPUpdateLastESKError(lastError, [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Unwrapped v6 session key length does not match SEIPDv2 cipher"}]);
+                continue;
+            }
+            resolvedAlg = seipdV2CipherAlg;
+        }
+        if (algorithmOut) {
+            *algorithmOut = resolvedAlg;
+        }
+        return candidateSessionKey;
+    }
+    return nil;
+}
+
++ (nullable NSArray<PGPPacket *> *)decryptEncryptedPayloadPackets:(NSArray<PGPPacket *> *)packets
+                                                          withESK:(id<PGPEncryptedSessionKeyPacketProtocol>)eskPacket
+                                                       sessionKey:(NSData *)sessionKeyData
+                                                        algorithm:(PGPSymmetricAlgorithm)sessionKeyAlgorithm
+                                                            error:(NSError * __autoreleasing _Nullable *)error {
+    NSMutableArray<PGPPacket *> *decryptedOutput = [NSMutableArray array];
+    PGPPublicKeyEncryptedSessionKeyPacket *pkESK = PGPCast(eskPacket, PGPPublicKeyEncryptedSessionKeyPacket);
+    PGPSymetricKeyEncryptedSessionKeyPacket *skESK = PGPCast(eskPacket, PGPSymetricKeyEncryptedSessionKeyPacket);
+    BOOL isV6ESK = (pkESK && pkESK.version == 6) || (skESK && skESK.version == 6);
+
+    for (PGPPacket *packet in packets) {
+        if (packet.tag == PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag) {
+            let symEncryptedDataPacket = PGPCast(packet, PGPSymmetricallyEncryptedIntegrityProtectedDataPacket);
+            if (isV6ESK != (symEncryptedDataPacket.version == 2)) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"ESK version must match SEIPD version (RFC 9580 §5.1.2)"}];
+                }
+                return nil;
+            }
+            NSError *seipdErr = nil;
+            let decryptedPackets = [symEncryptedDataPacket decryptWithSessionKeyAlgorithm:sessionKeyAlgorithm sessionKeyData:sessionKeyData error:&seipdErr];
+            if (seipdErr || decryptedPackets.count == 0) {
+                if (error) {
+                    *error = seipdErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Unable to decrypt SEIPD packet"}];
+                }
+                return nil;
+            }
+            [decryptedOutput addObjectsFromArray:decryptedPackets];
+        } else if (packet.tag == PGPSymmetricallyEncryptedDataPacketTag) {
+            if (isV6ESK || (pkESK && (pkESK.publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM768_X25519 || pkESK.publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM1024_X448))) {
+                if (error) {
+                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"v6 ESK and ML-KEM keys must not use obsolete SED tag 9 (RFC 9980 §4.3.1)"}];
+                }
+                return nil;
+            }
+            let symEncryptedDataPacket = PGPCast(packet, PGPSymmetricallyEncryptedDataPacket);
+            NSError *sedErr = nil;
+            let decryptedPackets = [symEncryptedDataPacket decryptWithSessionKeyAlgorithm:sessionKeyAlgorithm sessionKeyData:sessionKeyData error:&sedErr];
+            if (sedErr || decryptedPackets.count == 0) {
+                if (error) {
+                    *error = sedErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Unable to decrypt SED packet"}];
+                }
+                return nil;
+            }
+            [decryptedOutput addObjectsFromArray:decryptedPackets];
+        }
+    }
+
+    if (decryptedOutput.count == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Encrypted message contained no decryptable payload packet"}];
+        }
+        return nil;
+    }
+    return decryptedOutput;
+}
+
++ (nullable NSData *)unwrapSessionKeyFromSKESK:(PGPSymetricKeyEncryptedSessionKeyPacket *)sESKPacket
+                                 seipdV2Cipher:(PGPSymmetricAlgorithm)seipdV2CipherAlg
+                                    passphrase:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock
+                                  algorithmOut:(PGPSymmetricAlgorithm *)algorithmOut
+                                     lastError:(NSError * __strong *)lastError {
+    NSString *passphrase = passphraseBlock ? passphraseBlock(nil) : nil;
+    if (!passphrase) {
+        return nil;
+    }
+    PGPSymmetricAlgorithm skAlg = sESKPacket.symmetricAlgorithm;
+    NSError *skErr = nil;
+    NSData *derivedKey = [sESKPacket decryptSessionKeyWithPassphrase:passphrase sessionKeyAlgorithm:&skAlg error:&skErr];
+    PGPSymmetricAlgorithm useAlg = (sESKPacket.version == 6 && seipdV2CipherAlg != PGPSymmetricPlaintext) ? seipdV2CipherAlg : skAlg;
+    NSUInteger expectedSize = (useAlg == PGPSymmetricPlaintext) ? 0 : [PGPCryptoUtils keySizeOfSymmetricAlgorithm:useAlg];
+    if (expectedSize == NSNotFound) { expectedSize = 0; }
+    if (derivedKey && expectedSize > 0 && derivedKey.length == expectedSize) {
+        if (algorithmOut) {
+            *algorithmOut = useAlg;
+        }
+        return derivedKey;
+    }
+    if (derivedKey && !skErr) {
+        skErr = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Unwrapped SKESK session key length does not match SEIPD cipher"}];
+    }
+    PGPUpdateLastESKError(lastError, skErr);
+    return nil;
+}
+
++ (NSError *)errorForFailedSessionKeyUnwrap:(nullable NSError *)lastError
+                       sawMismatchedVersion:(BOOL)sawMismatchedESKVersion
+                              sawSEDPayload:(BOOL)sawSEDPayload
+                                   sawSKESK:(BOOL)sawSkESK {
+    if (lastError && (lastError.code == PGPErrorPassphraseInvalid || lastError.code == PGPErrorPassphraseRequired)) {
+        return lastError;
+    }
+    if (sawMismatchedESKVersion) {
+        NSString *msg = sawSEDPayload
+            ? @"v6 ESK must not precede obsolete SED tag 9 (RFC 9580 §5.1.2)"
+            : @"ESK packet version does not match SEIPD packet version (RFC 9580 §5.1.2)";
+        return [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: msg}];
+    }
+    if (lastError) {
+        return lastError;
+    }
+    if (sawSkESK) {
+        return [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPassphraseRequired userInfo:@{NSLocalizedDescriptionKey: @"Passphrase is required to decrypt session key"}];
+    }
+    return [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Unable to decrypt encrypted message with provided keys"}];
+}
+
+// Decrypt packets. Passphrase may be related to the key or to the symmetric encrypted message (no key in that case).
++ (nullable NSArray<PGPPacket *> *)decryptPacketsIfNeeded:(NSArray<PGPPacket *> *)encryptedPackets usingKeys:(NSArray<PGPKey *> *)keys passphrase:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey * _Nullable key))passphraseBlock error:(NSError * __autoreleasing _Nullable *)error {
+    NSArray<PGPPacket *> *packets = encryptedPackets;
+
+    // 1. Inspect encrypted payload packet (at most one SEIPD/SED per RFC 9580 §10.3) and collect ESK packets.
+    NSUInteger payloadSEIPDVersion = 1;
+    PGPSymmetricAlgorithm seipdV2CipherAlg = PGPSymmetricPlaintext;
+    BOOL sawEncryptedPayload = NO;
+    BOOL sawSEDPayload = NO;
+    NSUInteger encryptedPayloadCount = 0;
+    NSMutableArray<PGPPacket *> *primaryESKs = [NSMutableArray array];
+    NSMutableArray<PGPSymetricKeyEncryptedSessionKeyPacket *> *directV4SKESKs = [NSMutableArray array];
+
+    for (PGPPacket *pkt in packets) {
+        if (pkt.tag == PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag) {
+            encryptedPayloadCount++;
+            if (!sawEncryptedPayload) {
+                sawEncryptedPayload = YES;
+                PGPSymmetricallyEncryptedIntegrityProtectedDataPacket *seipd = PGPCast(pkt, PGPSymmetricallyEncryptedIntegrityProtectedDataPacket);
+                payloadSEIPDVersion = seipd.version;
+                if (payloadSEIPDVersion == 2) {
+                    seipdV2CipherAlg = seipd.v2SymmetricAlgorithm;
+                }
+            }
+        } else if (pkt.tag == PGPSymmetricallyEncryptedDataPacketTag) {
+            encryptedPayloadCount++;
+            if (!sawEncryptedPayload) {
+                sawEncryptedPayload = YES;
+                sawSEDPayload = YES;
+            }
+        } else if (pkt.tag == PGPPublicKeyEncryptedSessionKeyPacketTag) {
+            [primaryESKs addObject:pkt];
+        } else if (pkt.tag == PGPSymetricKeyEncryptedSessionKeyPacketTag) {
+            PGPSymetricKeyEncryptedSessionKeyPacket *skesk = PGPCast(pkt, PGPSymetricKeyEncryptedSessionKeyPacket);
+            if (skesk.version == 4 && skesk.encryptedSessionKey.length == 0) {
+                [directV4SKESKs addObject:skesk];
+            } else {
+                [primaryESKs addObject:pkt];
+            }
+        }
+    }
+
+    if (encryptedPayloadCount > 1) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Encrypted message must contain at most one SEIPD/SED payload packet (RFC 9580 §10.3)"}];
+        }
         return nil;
     }
 
-    if (eskPacket && sessionKeyData) {
-        // 2 Decrypt encrypted data
-        for (PGPPacket *packet in packets) {
-            switch (packet.tag) {
-                case PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag: {
-                    // decrypt PGPSymmetricallyEncryptedIntegrityProtectedDataPacket
-                    let symEncryptedDataPacket = PGPCast(packet, PGPSymmetricallyEncryptedIntegrityProtectedDataPacket);
-                    let decryptedPackets = [symEncryptedDataPacket decryptWithSessionKeyAlgorithm:sessionKeyAlgorithm sessionKeyData:sessionKeyData error:error];
-                    [packets addObjectsFromArray:decryptedPackets];
-                } break;
-                case PGPSymmetricallyEncryptedDataPacketTag: {
-                    let symEncryptedDataPacket = PGPCast(packet, PGPSymmetricallyEncryptedDataPacket);
-                    let decryptedPackets = [symEncryptedDataPacket decryptWithSessionKeyAlgorithm:sessionKeyAlgorithm sessionKeyData:sessionKeyData error:error];
-                    [packets addObjectsFromArray:decryptedPackets];
-                } break;
-                default:
-                    break;
-            }
-        }
-    }
-
-    // 3 append any non-encrypted literal data
-    let literalPackets = [packets pgp_objectsPassingTest:^BOOL(PGPPacket *packet, BOOL *stop) {
-        *stop = NO;
-        return packet.tag == PGPLiteralDataPacketTag;
-    }];
-    [packets addObjectsFromArray:literalPackets];
-
-    if (packets.count == 0) {
+    BOOL sawAnyESK = (primaryESKs.count > 0 || directV4SKESKs.count > 0);
+    if (!sawEncryptedPayload && sawAnyESK) {
         if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unable to find valid data to decrypt." }];
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Encrypted message contained no decryptable payload packet"}];
         }
-        return encryptedPackets;
+        return nil;
     }
 
-    return packets;
+    if (!sawEncryptedPayload) {
+        if (packets.count == 0) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unable to find valid data to decrypt." }];
+            }
+            return encryptedPackets;
+        }
+        return packets;
+    }
+
+    // 2. Try each ESK packet (authenticated PKESKs / v6 SKESKs / v4-with-ESK SKESKs before direct-S2K v4 SKESKs)
+    // and decrypt the payload strictly into a fresh array, returning on the first verified decryption.
+    BOOL payloadNeedsV6ESK = (payloadSEIPDVersion == 2);
+    NSArray<PGPPacket *> *orderedESKs = [primaryESKs arrayByAddingObjectsFromArray:directV4SKESKs];
+    NSError *lastESKError = nil;
+    NSError *lastPayloadError = nil;
+    BOOL sawSkESK = NO;
+    BOOL sawMismatchedESKVersion = NO;
+
+    for (PGPPacket *packet in orderedESKs) {
+        id<PGPEncryptedSessionKeyPacketProtocol> eskPacket = nil;
+        NSData *sessionKeyData = nil;
+        PGPSymmetricAlgorithm sessionKeyAlgorithm = PGPSymmetricPlaintext;
+
+        if (packet.tag == PGPSymetricKeyEncryptedSessionKeyPacketTag) {
+            let sESKPacket = PGPCast(packet, PGPSymetricKeyEncryptedSessionKeyPacket);
+            if ((sESKPacket.version == 6) != payloadNeedsV6ESK) {
+                sawMismatchedESKVersion = YES;
+                continue;
+            }
+            sawSkESK = YES;
+            sessionKeyData = [self unwrapSessionKeyFromSKESK:sESKPacket seipdV2Cipher:seipdV2CipherAlg passphrase:passphraseBlock algorithmOut:&sessionKeyAlgorithm lastError:&lastESKError];
+            eskPacket = sESKPacket;
+        } else if (packet.tag == PGPPublicKeyEncryptedSessionKeyPacketTag) {
+            let pkESKPacket = PGPCast(packet, PGPPublicKeyEncryptedSessionKeyPacket);
+            if ((pkESKPacket.version == 6) != payloadNeedsV6ESK) {
+                sawMismatchedESKVersion = YES;
+                continue;
+            }
+            sessionKeyData = [self unwrapSessionKeyFromPKESK:pkESKPacket seipdV2Cipher:seipdV2CipherAlg usingKeys:keys passphrase:passphraseBlock algorithmOut:&sessionKeyAlgorithm lastError:&lastESKError];
+            eskPacket = pkESKPacket;
+        }
+
+        if (!sessionKeyData || !eskPacket) {
+            continue;
+        }
+
+        NSError *payloadErr = nil;
+        NSArray<PGPPacket *> *decrypted = [self decryptEncryptedPayloadPackets:packets withESK:eskPacket sessionKey:sessionKeyData algorithm:sessionKeyAlgorithm error:&payloadErr];
+        PGPCleanseIfMutable(sessionKeyData);
+        if (decrypted) {
+            return decrypted;
+        }
+        if (payloadErr) {
+            lastPayloadError = payloadErr;
+        }
+    }
+
+    if (error) {
+        if (lastPayloadError && !(lastESKError && (lastESKError.code == PGPErrorPassphraseInvalid || lastESKError.code == PGPErrorPassphraseRequired))) {
+            *error = lastPayloadError;
+        } else {
+            *error = [self errorForFailedSessionKeyUnwrap:lastESKError sawMismatchedVersion:sawMismatchedESKVersion sawSEDPayload:sawSEDPayload sawSKESK:sawSkESK];
+        }
+    }
+    return nil;
+}
+
++ (BOOL)collectEncryptionRecipientsFromKeys:(NSArray<PGPKey *> *)keys
+                                 shouldSign:(BOOL)shouldSign
+                             partialKeysOut:(NSMutableArray<PGPPartialKey *> *)recipientPartialKeys
+                              keyPacketsOut:(NSMutableArray<PGPPublicKeyPacket *> *)encryptionKeyPackets
+                                      error:(NSError * __autoreleasing _Nullable *)error {
+    for (PGPKey *key in keys) {
+        PGPPartialKey *publicPartialKey = key.publicKey;
+        if (!publicPartialKey) {
+            if (shouldSign && key.signingSecretKey) {
+                continue;
+            }
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Recipient key has no public key for encryption"}];
+            }
+            return NO;
+        }
+        NSError *collectErr = nil;
+        let ep = PGPCast([publicPartialKey encryptionKeyPacket:&collectErr], PGPPublicKeyPacket);
+        if (!ep || !PGPAlgorithmSupportsPKESKEncryptionForKeyVersion(ep.publicKeyAlgorithm, ep.version)) {
+            if (shouldSign && key.signingSecretKey) {
+                continue;
+            }
+            if (error) {
+                *error = collectErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Recipient key has no usable public-key encryption subkey"}];
+            }
+            return NO;
+        }
+        [recipientPartialKeys addObject:publicPartialKey];
+        [encryptionKeyPackets addObject:ep];
+    }
+    if (encryptionKeyPackets.count == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"No recipient key supports public-key encryption"}];
+        }
+        return NO;
+    }
+    return YES;
 }
 
 + (nullable NSData *)encrypt:(NSData *)dataToEncrypt addSignature:(BOOL)shouldSign usingKeys:(NSArray<PGPKey *> *)keys passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock error:(NSError * __autoreleasing _Nullable *)error {
-    let publicPartialKeys = [NSMutableArray<PGPPartialKey *> array];
-    for (PGPKey *key in keys) {
-        [publicPartialKeys pgp_addObject:key.publicKey];
+    if (error) {
+        *error = nil;
     }
-
     let encryptedMessage = [NSMutableData data];
 
-    // PGPPublicKeyEncryptedSessionKeyPacket goes here
-    let preferredSymmeticAlgorithm = [PGPPartialKey preferredSymmetricAlgorithmForKeys:publicPartialKeys];
+    let recipientPartialKeys = [NSMutableArray<PGPPartialKey *> array];
+    let encryptionKeyPackets = [NSMutableArray<PGPPublicKeyPacket *> array];
+    if (![self collectEncryptionRecipientsFromKeys:keys shouldSign:shouldSign partialKeysOut:recipientPartialKeys keyPacketsOut:encryptionKeyPackets error:error]) {
+        return nil;
+    }
+    BOOL hasV6Recipient = NO;
+    BOOL allSupportSEIPDv2 = YES;
+    for (NSUInteger i = 0; i < recipientPartialKeys.count; i++) {
+        PGPPublicKeyPacket *ep = encryptionKeyPackets[i];
+        if (ep.version == 0x06) {
+            hasV6Recipient = YES;
+            continue;
+        }
+        BOOL algSupportsV6PKESK = (ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM768_X25519 ||
+                                   ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmX25519 ||
+                                   ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmECDH ||
+                                   ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmRSA);
+        if (ep.version != 0x04 || !algSupportsV6PKESK || ![recipientPartialKeys[i] supportsSEIPDv2]) {
+            allSupportSEIPDv2 = NO;
+        }
+    }
+    if (hasV6Recipient && !allSupportSEIPDv2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Cannot mix v4 recipients without SEIPDv2 support and v6 recipients in one message (RFC 9580 §10.3.2.1)"}];
+        }
+        return nil;
+    }
+    // RFC 9580 §10.3.2.1: Use v6 PKESK + SEIPDv2 whenever all recipients support SEIPDv2.
+    BOOL useV6PKESK = allSupportSEIPDv2;
+
+    BOOL requiresAESSymmetric = NO;
+    for (PGPPublicKeyPacket *ep in encryptionKeyPackets) {
+        if (ep.version != 0x06 &&
+            (ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmMLKEM768_X25519 ||
+             ep.publicKeyAlgorithm == PGPPublicKeyAlgorithmX25519)) {
+            requiresAESSymmetric = YES;
+            break;
+        }
+    }
+    PGPSymmetricAlgorithm preferredSymmeticAlgorithm = PGPSymmetricPlaintext;
+    UInt8 seipdV2AEADAlg = 2;
+    if (useV6PKESK) {
+        if (![PGPPartialKey preferredAEADCiphersuiteForKeys:recipientPartialKeys symmetricAlgorithmOut:&preferredSymmeticAlgorithm aeadAlgorithmOut:&seipdV2AEADAlg]) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Recipients have no common AEAD ciphersuite"}];
+            }
+            return nil;
+        }
+    } else if (requiresAESSymmetric) {
+        preferredSymmeticAlgorithm = [PGPPartialKey preferredAESCipherForKeys:recipientPartialKeys];
+        if (preferredSymmeticAlgorithm == PGPSymmetricPlaintext) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{NSLocalizedDescriptionKey: @"Recipients have no common AES cipher"}];
+            }
+            return nil;
+        }
+    } else {
+        preferredSymmeticAlgorithm = [PGPPartialKey preferredSymmetricAlgorithmForKeys:recipientPartialKeys];
+    }
 
     // Random bytes as a string to be used as a key
     NSUInteger keySize = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:preferredSymmeticAlgorithm];
+    if (keySize == 0 || keySize == NSNotFound) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Unsupported negotiated symmetric cipher"}];
+        }
+        return nil;
+    }
     let sessionKeyData = [PGPCryptoUtils randomData:keySize];
 
-    for (PGPPartialKey *publicPartialKey in publicPartialKeys) {
-        // Encrypted Message :- Encrypted Data | ESK Sequence, Encrypted Data.
-        // Encrypted Data :- Symmetrically Encrypted Data Packet | Symmetrically Encrypted Integrity Protected Data Packet
-        // ESK :- Public-Key Encrypted Session Key Packet | Symmetric-Key Encrypted Session Key Packet.
-
-        // ESK
-        let encryptionKeyPacket = PGPCast([publicPartialKey encryptionKeyPacket:error], PGPPublicKeyPacket);
-        if (!encryptionKeyPacket) {
-            continue;
-        }
+    for (PGPPublicKeyPacket *encryptionKeyPacket in encryptionKeyPackets) {
 
         let pkESKeyPacket = [[PGPPublicKeyEncryptedSessionKeyPacket alloc] init];
         pkESKeyPacket.keyID = encryptionKeyPacket.keyID;
         pkESKeyPacket.publicKeyAlgorithm = encryptionKeyPacket.publicKeyAlgorithm;
-        BOOL encrypted = [pkESKeyPacket encrypt:encryptionKeyPacket sessionKeyData:sessionKeyData sessionKeyAlgorithm:preferredSymmeticAlgorithm error:error];
-        if (!encrypted || (error && *error)) {
-            PGPLogDebug(@"Failed encrypt Symmetric-key Encrypted Session Key packet. Error: %@", error ? *error : @"Unknown");
+        NSError *pkEskErr = nil;
+        BOOL encrypted = [pkESKeyPacket encrypt:encryptionKeyPacket version:(useV6PKESK ? 6 : 3) sessionKeyData:sessionKeyData sessionKeyAlgorithm:preferredSymmeticAlgorithm error:&pkEskErr];
+        NSData *pkEskData = encrypted ? [pkESKeyPacket export:&pkEskErr] : nil;
+        if (!encrypted || !pkEskData) {
+            PGPCleanseIfMutable(sessionKeyData);
+            PGPLogDebug(@"Failed to encrypt Public-key Encrypted Session Key packet. Error: %@", pkEskErr);
+            if (error) {
+                *error = pkEskErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Failed to encrypt session key"}];
+            }
             return nil;
         }
-        [encryptedMessage pgp_appendData:[pkESKeyPacket export:error]];
-        if (error && *error) {
-            PGPLogDebug(@"Missing literal data. Error: %@", error ? *error : @"Unknown");
-            return nil;
-        }
+        [encryptedMessage pgp_appendData:pkEskData];
 
         // TODO: find the compression type most common to the used keys
     }
@@ -360,6 +705,10 @@ NS_ASSUME_NONNULL_BEGIN
     if (shouldSign) {
         // sign data if requested
         content = [self sign:dataToEncrypt detached:NO usingKeys:keys passphraseForKey:passphraseForKeyBlock error:error];
+        if (!content) {
+            PGPCleanseIfMutable(sessionKeyData);
+            return nil;
+        }
         let compressedPacket = [[PGPCompressedPacket alloc] initWithData:content type:PGPCompressionZLIB];
         content = [compressedPacket export:error];
     } else {
@@ -370,6 +719,7 @@ NS_ASSUME_NONNULL_BEGIN
 
         let literalPacketData = [literalPacket export:error];
         if (error && *error) {
+            PGPCleanseIfMutable(sessionKeyData);
             PGPLogDebug(@"Missing literal packet data. Error: %@", *error);
             return nil;
         }
@@ -378,21 +728,30 @@ NS_ASSUME_NONNULL_BEGIN
         content = [compressedPacket export:error];
     }
     
-    if (!content || (error && *error)) {
+    if (!content) {
+        PGPCleanseIfMutable(sessionKeyData);
         return nil;
     }
 
     let symEncryptedDataPacket = [[PGPSymmetricallyEncryptedIntegrityProtectedDataPacket alloc] init];
-    [symEncryptedDataPacket encrypt:content symmetricAlgorithm:preferredSymmeticAlgorithm sessionKeyData:sessionKeyData error:error];
-
-    if (error && *error) {
+    NSError *seipdErr = nil;
+    BOOL seipdOK = useV6PKESK
+        ? [symEncryptedDataPacket encryptV2WithData:content symmetricAlgorithm:preferredSymmeticAlgorithm aeadAlgorithm:seipdV2AEADAlg sessionKeyData:sessionKeyData error:&seipdErr]
+        : [symEncryptedDataPacket encrypt:content symmetricAlgorithm:preferredSymmeticAlgorithm sessionKeyData:sessionKeyData error:&seipdErr];
+    PGPCleanseIfMutable(sessionKeyData);
+    if (!seipdOK) {
+        if (error) {
+            *error = seipdErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{NSLocalizedDescriptionKey: @"Symmetric encryption failed"}];
+        }
         return nil;
     }
 
-    [encryptedMessage pgp_appendData:[symEncryptedDataPacket export:error]];
-    if (error && *error) {
+    NSData *seipdExport = [symEncryptedDataPacket export:&seipdErr];
+    if (!seipdExport) {
+        if (error) { *error = seipdErr; }
         return nil;
     }
+    [encryptedMessage pgp_appendData:seipdExport];
 
     return encryptedMessage;
 }
@@ -406,8 +765,9 @@ NS_ASSUME_NONNULL_BEGIN
     // TODO: Use prefered hash alhorithm for key
     PGPHashAlgorithm preferedHashAlgorithm = PGPHashSHA512;
 
-    // Calculate signatures signatures
+    // Calculate signatures
     let signatures = [NSMutableArray<PGPSignaturePacket *> array];
+    NSError *lastSignError = nil;
     for (PGPKey *key in keys) {
         // Sign with the signing keys only
         if (!key.signingSecretKey) {
@@ -416,8 +776,10 @@ NS_ASSUME_NONNULL_BEGIN
         // Signed Message :- Signature Packet, Literal Message
         let signaturePacket = [PGPSignaturePacket signaturePacket:PGPSignatureBinaryDocument hashAlgorithm:preferedHashAlgorithm];
         let passphrase = passphraseBlock ? passphraseBlock(key) : nil;
-        if (![signaturePacket signData:data withKey:key subKey:nil passphrase:passphrase userID:nil error:error]) {
+        NSError *signErr = nil;
+        if (![signaturePacket signData:data withKey:key subKey:nil passphrase:passphrase userID:nil error:&signErr]) {
             PGPLogDebug(@"Can't sign data");
+            lastSignError = signErr ?: lastSignError;
             continue;
         }
 
@@ -426,9 +788,9 @@ NS_ASSUME_NONNULL_BEGIN
 
     if (signatures.count == 0) {
         if (error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Unable to sign. Can't create any signature for keys." }];
-            return nil;
+            *error = lastSignError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Unable to sign. Can't create any signature for keys." }];
         }
+        return nil;
     }
 
     let outputData = [NSMutableData data];
@@ -461,8 +823,15 @@ NS_ASSUME_NONNULL_BEGIN
         onePassPacket.signatureType = signaturePacket.type;
         onePassPacket.publicKeyAlgorithm = signaturePacket.publicKeyAlgorithm;
         onePassPacket.hashAlgorithm = signaturePacket.hashAlgoritm;
-        onePassPacket.keyID = PGPNN(signaturePacket.issuerKeyID);
-        onePassPacket.isNested = NO;
+        if (signaturePacket.version == 0x06) {
+            onePassPacket.version = 6;
+            onePassPacket.salt = signaturePacket.saltData;
+            onePassPacket.keyFingerprint = signaturePacket.v6HashedIssuerFingerprint;
+            onePassPacket.keyID = nil;
+        } else {
+            onePassPacket.keyID = PGPNN(signaturePacket.issuerKeyID);
+        }
+        onePassPacket.isNested = (signaturePacket != signatures.lastObject);
         NSError * _Nullable onePassExportError = nil;
         [outputData pgp_appendData:[onePassPacket export:&onePassExportError]];
         if (onePassExportError) {
@@ -528,12 +897,96 @@ NS_ASSUME_NONNULL_BEGIN
     // TODO: check expiration and revocation
     let packet = [PGPPacketFactory packetWithData:binarySignature offset:0 consumedBytes:nil];
     let signaturePacket = PGPCast(packet, PGPSignaturePacket);
-    let issuerKeyID = signaturePacket.issuerKeyID;
-    if (issuerKeyID) {
-        let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
+    if (signaturePacket) {
+        let issuerKey = [self findPublicKeyForSignature:signaturePacket inKeys:keys];
         return issuerKey != nil;
     }
 
+    return NO;
+}
+
++ (nullable PGPKey *)findPublicKeyWithV6Fingerprint:(NSData *)v6Fingerprint inKeys:(NSArray<PGPKey *> *)keys {
+    if (v6Fingerprint.length != 32) {
+        return nil;
+    }
+    for (PGPKey *candidate in keys) {
+        PGPPartialKey *pub = candidate.publicKey;
+        if (!pub) { continue; }
+        PGPPublicKeyPacket *prim = PGPCast(pub.primaryKeyPacket, PGPPublicKeyPacket);
+        if (prim && PGPEqualObjects(prim.fingerprint.hashedData, v6Fingerprint)) {
+            return candidate;
+        }
+        for (PGPPartialSubKey *sub in pub.subKeys) {
+            PGPPublicKeyPacket *subPk = PGPCast(sub.primaryKeyPacket, PGPPublicKeyPacket);
+            if (subPk && PGPEqualObjects(subPk.fingerprint.hashedData, v6Fingerprint)) {
+                return candidate;
+            }
+        }
+    }
+    return nil;
+}
+
++ (nullable PGPKey *)findPublicKeyForSignature:(PGPSignaturePacket *)signaturePacket inKeys:(NSArray<PGPKey *> *)keys {
+    // For v6 signatures, prefer full 32-byte hashed Issuer Fingerprint matching over 64-bit KeyID.
+    if (signaturePacket.version == 0x06) {
+        NSData *v6Fingerprint = signaturePacket.v6HashedIssuerFingerprint;
+        if (v6Fingerprint) {
+            return [self findPublicKeyWithV6Fingerprint:v6Fingerprint inKeys:keys];
+        }
+    }
+    PGPKeyID *issuerKeyID = signaturePacket.issuerKeyID;
+    return issuerKeyID ? [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys] : nil;
+}
+
++ (BOOL)verifyDetachedSignature:(NSData *)detachedSignature
+                        forData:(NSData *)binarySignedData
+                      usingKeys:(NSArray<PGPKey *> *)keys
+             certifyWithRootKey:(BOOL)certifyWithRootKey
+                          error:(NSError * __autoreleasing _Nullable *)error {
+    let binaryDetachedSignature = [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:detachedSignature error:error].firstObject;
+    if (binaryDetachedSignature) {
+        NSArray<PGPPacket *> *sigPackets = [self readPacketsFromData:binaryDetachedSignature];
+        BOOL sawSignaturePacket = NO;
+        NSError *lastVerifyError = nil;
+        for (PGPPacket *packet in sigPackets) {
+            PGPSignaturePacket *signaturePacket = PGPCast(packet, PGPSignaturePacket);
+            if (!signaturePacket) {
+                continue;
+            }
+            sawSignaturePacket = YES;
+            let issuerKeyID = signaturePacket.issuerKeyID;
+            if (issuerKeyID) {
+                let issuerKey = [self findPublicKeyForSignature:signaturePacket inKeys:keys];
+                if (!issuerKey) {
+                    lastVerifyError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
+                    continue;
+                }
+                NSError *vErr = nil;
+                BOOL isValid = [signaturePacket verifyData:binarySignedData publicKey:issuerKey error:&vErr];
+                if (isValid && certifyWithRootKey) {
+                    isValid = [self verifyCertification:issuerKey usingKeys:keys error:&vErr];
+                }
+                if (isValid) {
+                    return YES;
+                }
+                lastVerifyError = vErr ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
+            } else {
+                for (PGPKey *candidateKey in keys) {
+                    if (candidateKey.publicKey && [signaturePacket verifyData:binarySignedData publicKey:candidateKey error:nil]) {
+                        if (!certifyWithRootKey || [self verifyCertification:candidateKey usingKeys:keys error:&lastVerifyError]) {
+                            return YES;
+                        }
+                    }
+                }
+            }
+        }
+        if (sawSignaturePacket && error && !*error) {
+            *error = lastVerifyError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
+        }
+    }
+    if (error && !*error) {
+        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
+    }
     return NO;
 }
 
@@ -553,33 +1006,9 @@ NS_ASSUME_NONNULL_BEGIN
         return NO;
     }
 
-    // Use detached signature if provided.
-    // In that case treat input data as blob to be verified with the signature. Don't parse it.
+    // Use detached signature if provided: treat input data as a raw blob, do not parse as packets.
     if (detachedSignature) {
-        let binarydetachedSignature = [PGPArmor convertArmoredMessage2BinaryBlocksWhenNecessary:detachedSignature error:error].firstObject;
-        if (binarydetachedSignature) {
-            let packet = [PGPPacketFactory packetWithData:binarydetachedSignature offset:0 consumedBytes:nil];
-            let signaturePacket = PGPCast(packet, PGPSignaturePacket);
-            let issuerKeyID = signaturePacket.issuerKeyID;
-            if (issuerKeyID) {
-                let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
-                if (!issuerKey) {
-                    if (error) {
-                        *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
-                    }
-                    return NO;
-                }
-                BOOL isValid = [signaturePacket verifyData:binarySignedData publicKey:issuerKey error:error];
-                if (!isValid && error && !*error) {
-                    *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
-                }
-                return isValid;
-            }
-        }
-        if (error && !*error) {
-            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Invalid signature." }];
-        }
-        return NO;
+        return [self verifyDetachedSignature:detachedSignature forData:binarySignedData usingKeys:keys certifyWithRootKey:certifyWithRootKey error:error];
     }
 
     // Otherwise treat input data as PGP Message and process for literal data.
@@ -621,9 +1050,48 @@ NS_ASSUME_NONNULL_BEGIN
     return [self verify:signedData withSignature:detachedSignature usingKeys:keys certifyWithRootKey:NO passphraseForKey:passphraseForKeyBlock error:error];
 }
 
++ (BOOL)onePassPacket:(PGPOnePassSignaturePacket *)ops matchesSignaturePacket:(PGPSignaturePacket *)signaturePacket {
+    UInt8 expectedOpsVersion = (signaturePacket.version == 0x06) ? 6 : 3;
+    BOOL matches = (ops.version == expectedOpsVersion) &&
+                   ops.signatureType == signaturePacket.type &&
+                   ops.publicKeyAlgorithm == signaturePacket.publicKeyAlgorithm &&
+                   ops.hashAlgorithm == signaturePacket.hashAlgoritm;
+    if (!matches) {
+        return NO;
+    }
+    if (ops.version == 3) {
+        PGPKeyID *sigKeyID = signaturePacket.issuerKeyID;
+        if (ops.keyID && !ops.keyID.isWildcard && sigKeyID && !PGPEqualObjects(ops.keyID, sigKeyID)) {
+            return NO;
+        }
+        return YES;
+    }
+    if (ops.salt.length == 0 || !PGPEqualObjects(ops.salt, signaturePacket.saltData)) {
+        return NO;
+    }
+    if (ops.keyFingerprint.length != 32) {
+        return NO;
+    }
+    BOOL hasHashedIssuerFpSubpacket = NO;
+    for (PGPSignatureSubpacket *sp in signaturePacket.hashedSubpackets) {
+        if ((sp.type & 0x7F) == PGPSignatureSubpacketTypeIssuerFingerprint) {
+            hasHashedIssuerFpSubpacket = YES;
+            break;
+        }
+    }
+    if (!hasHashedIssuerFpSubpacket) {
+        // RFC 9580 §5.2.3.35: Issuer Fingerprint is SHOULD; when omitted on the signature,
+        // v6 OPS supplies the authoritative 32-byte key fingerprint.
+        return YES;
+    }
+    NSData *sigFp = signaturePacket.v6HashedIssuerFingerprint;
+    return sigFp && PGPEqualObjects(ops.keyFingerprint, sigFp);
+}
+
 + (PGPVerification *)verifyPackets:(NSArray *)accumulatedPackets usingKeys:(NSArray<PGPKey *> *)keys certifyWithRootKey:(BOOL)certifyWithRootKey passphraseForKey:(nullable NSString * _Nullable(^NS_NOESCAPE)(PGPKey *key))passphraseForKeyBlock {
     PGPVerification *result = [PGPVerification new];
     let signatures = [NSMutableArray<PGPSignaturePacket *> array];
+    let onePassPackets = [NSMutableArray<PGPOnePassSignaturePacket *> array];
     PGPLiteralPacket * _Nullable literalPacket = nil;
 
     int onePassSignatureCount = 0;
@@ -631,10 +1099,10 @@ NS_ASSUME_NONNULL_BEGIN
     for (PGPPacket *packet in accumulatedPackets) {
         switch (packet.tag) {
             case PGPCompressedDataPacketTag:
-                // ignore here
                 break;
             case PGPOnePassSignaturePacketTag:
                 onePassSignatureCount++;
+                [onePassPackets pgp_addObject:PGPCast(packet, PGPOnePassSignaturePacket)];
                 break;
             case PGPLiteralDataPacketTag:
                 // Only first literal packet is considered as correct
@@ -663,30 +1131,69 @@ NS_ASSUME_NONNULL_BEGIN
     }
 
     if (!verificationError) {
-        for (PGPSignaturePacket *signaturePacket in signatures) {
-            let issuerKeyID = signaturePacket.issuerKeyID;
+        BOOL anyValid = NO;
+        NSError *lastSigError = nil;
+        for (NSUInteger sigIdx = 0; sigIdx < signatures.count; sigIdx++) {
+            PGPSignaturePacket *signaturePacket = signatures[sigIdx];
+            PGPOnePassSignaturePacket * _Nullable matchedOps = nil;
+            if (onePassPackets.count == signatures.count && sigIdx < onePassPackets.count) {
+                matchedOps = onePassPackets[signatures.count - 1 - sigIdx];
+                if (![self onePassPacket:matchedOps matchesSignaturePacket:signaturePacket]) {
+                    lastSigError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"One-Pass Signature packet does not match Signature packet (RFC 9580 §5.4)." }];
+                    continue;
+                }
+            }
+            PGPKeyID *issuerKeyID = signaturePacket.issuerKeyID;
+            PGPKey * _Nullable issuerKey = nil;
+            PGPPublicKeyPacket * _Nullable opsResolvedSigningPacket = nil;
+            BOOL usedOpsFingerprint = NO;
+            if (!issuerKeyID && matchedOps && matchedOps.version == 6 && matchedOps.keyFingerprint.length == 32) {
+                usedOpsFingerprint = YES;
+                issuerKeyID = [[PGPKeyID alloc] initWithLongKey:[matchedOps.keyFingerprint subdataWithRange:NSMakeRange(0, 8)]];
+                issuerKey = [self findPublicKeyWithV6Fingerprint:matchedOps.keyFingerprint inKeys:keys];
+                if (issuerKey) {
+                    opsResolvedSigningPacket = [issuerKey.publicKey authorizedKeyPacketForFingerprint:matchedOps.keyFingerprint
+                                                                                                keyID:nil
+                                                                                                usage:PGPKeyUsageSignData
+                                                                                        referenceDate:signaturePacket.creationDate
+                                                                                                error:nil];
+                }
+            }
             if (!issuerKeyID) {
-                verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature has no issuer key ID." }];
-                break;
+                lastSigError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature has no issuer key ID." }];
+                continue;
             }
 
-            let issuerKey = [PGPKeyring findKeyWithKeyID:issuerKeyID type:PGPKeyTypePublic in:keys];
+            if (!usedOpsFingerprint && !issuerKey) {
+                issuerKey = [self findPublicKeyForSignature:signaturePacket inKeys:keys];
+            }
             if (!issuerKey) {
-                verificationError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
-                break;
+                lastSigError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorSignatureVerificationMissingKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. No public key.", PGPMissingPublicKeyIdUserInfoKey: issuerKeyID }];
+                continue;
+            }
+            if (usedOpsFingerprint && !opsResolvedSigningPacket) {
+                lastSigError = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorPublicKeyMissingSigningPacketForSignatureIssuer userInfo:@{ NSLocalizedDescriptionKey: @"Public key is missing valid signing packet for One-Pass Signature issuer fingerprint." }];
+                continue;
             }
 
             NSError *verifyError = nil;
-            BOOL isValid = [signaturePacket verifyData:literalPacket.literalRawData publicKey:issuerKey error:&verifyError];
+            BOOL isValid = opsResolvedSigningPacket
+                ? [signaturePacket verifyData:literalPacket.literalRawData publicKey:issuerKey signingKeyPacket:opsResolvedSigningPacket userID:nil error:&verifyError]
+                : [signaturePacket verifyData:literalPacket.literalRawData publicKey:issuerKey error:&verifyError];
             if (isValid && certifyWithRootKey) {
                 isValid = [self verifyCertification:issuerKey usingKeys:keys error:&verifyError];
             }
             if (!isValid) {
                 PGPErrorCode code = verifyError ? (PGPErrorCode)verifyError.code : PGPErrorInvalidSignature;
-                verificationError = verifyError ?: [NSError errorWithDomain:PGPErrorDomain code:code userInfo:@{ NSLocalizedDescriptionKey: @"Signature verification failed." }];
-                break;
+                lastSigError = verifyError ?: [NSError errorWithDomain:PGPErrorDomain code:code userInfo:@{ NSLocalizedDescriptionKey: @"Signature verification failed." }];
+                continue;
             }
             result.keyID = issuerKeyID;
+            anyValid = YES;
+            break;
+        }
+        if (!anyValid) {
+            verificationError = lastSigError ?: [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Signature verification failed." }];
         }
     }
 
@@ -699,48 +1206,51 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (BOOL)verifyCertification:(PGPKey*)issuerKey usingKeys:(NSArray<PGPKey *> *)keys error:(NSError * __autoreleasing _Nullable *)error {
-    BOOL isValid = YES;
-    // Add additional signature check
+    BOOL isValid = NO;
+    if (issuerKey.publicKey.users.count == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingPublicKeySignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Public key has no User ID." }];
+        }
+        return NO;
+    }
     PGPUser* user = PGPCast(issuerKey.publicKey.users[0], PGPUser);
-                   
     if (user.otherSignatures.count > 0) {
         PGPSignaturePacket* userSignature = user.otherSignatures[0];
         if (!userSignature) {
-           if (error) {
-               *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingPublicKeySignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. User has not signed with trusted CA." }];
-           }
-           return NO;
-       }
-       
-       PGPKeyID* rootKeyID = userSignature.issuerKeyID;
-       if (rootKeyID) {
-           let rootKey = [PGPKeyring findKeyWithKeyID:rootKeyID type:PGPKeyTypePublic in:keys];
-           if (!rootKey) {
-               if (error) {
-                   *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingRootPublicKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Root CA is not found or invalid." }];
-               }
-               return NO;
-           }
-           // TODO: check expiration
-           isValid &= [userSignature verifyCertificateSignature:issuerKey rootCert:rootKey userID:issuerKey.publicKey.users[0].userID error:error];
-           
-           if (isValid) {
-               return YES;
-           }
-           else {
-               if (error) {
-                   *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Signature is invalid." }];
-               }
-           }
-       }
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingPublicKeySignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. User has not signed with trusted CA." }];
+            }
+            return NO;
+        }
+
+        PGPKeyID* rootKeyID = userSignature.issuerKeyID;
+        if (!rootKeyID) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingRootPublicKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Certification signature is missing issuer key ID." }];
+            }
+            return NO;
+        }
+        let rootKey = [self findPublicKeyForSignature:userSignature inKeys:keys];
+        if (!rootKey) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingRootPublicKey userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Root CA is not found or invalid." }];
+            }
+            return NO;
+        }
+        isValid = [userSignature verifyCertificateSignature:issuerKey rootCert:rootKey userID:user.userID error:error];
+        if (isValid) {
+            return YES;
+        }
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidSignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Signature is invalid." }];
+        }
     }
     else {
-        isValid = NO;
         if (error) {
             *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorMissingPublicKeySignature userInfo:@{ NSLocalizedDescriptionKey: @"Unable to check signature. Public key signature is missing." }];
         }
     }
-    
+
     return isValid;
 }
 
@@ -817,7 +1327,9 @@ NS_ASSUME_NONNULL_BEGIN
         switch (packet.tag) {
             case PGPPublicKeyEncryptedSessionKeyPacketTag: {
                 let publicKeyEncrypteSessionKey = PGPCast(packet, PGPPublicKeyEncryptedSessionKeyPacket);
-                [foundKeys addObject:publicKeyEncrypteSessionKey.keyID];
+                if (publicKeyEncrypteSessionKey.keyID) {
+                    [foundKeys addObject:publicKeyEncrypteSessionKey.keyID];
+                }
             } break;
             default:
                 break;
@@ -833,9 +1345,14 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 + (NSArray<PGPPacket *> *)readPacketsFromData:(NSData *)data offset:(NSUInteger)offsetPosition {
+    return [self readPacketsFromData:data offset:offsetPosition depth:0];
+}
+
++ (NSArray<PGPPacket *> *)readPacketsFromData:(NSData *)data offset:(NSUInteger)offsetPosition depth:(NSUInteger)depth {
     PGPAssertClass(data, NSData);
 
-    if (data.length == 0) {
+    static const NSUInteger kMaxCompressionNestingDepth = 16;
+    if (data.length == 0 || depth > kMaxCompressionNestingDepth) {
         return @[];
     }
 
@@ -847,10 +1364,10 @@ NS_ASSUME_NONNULL_BEGIN
             let packet = [PGPPacketFactory packetWithData:data offset:offset consumedBytes:&consumedBytes];
             [accumulatedPackets pgp_addObject:packet];
 
-            // A compressed Packet contains more packets.
+            // A compressed Packet contains more packets (bounded nesting depth prevents stack overflow).
             let _Nullable compressedPacket = PGPCast(packet, PGPCompressedPacket);
-            if (compressedPacket) {
-                let uncompressedPackets = [self readPacketsFromData:compressedPacket.decompressedData offset:0];
+            if (compressedPacket && depth < kMaxCompressionNestingDepth) {
+                let uncompressedPackets = [self readPacketsFromData:compressedPacket.decompressedData offset:0 depth:depth + 1];
                 [accumulatedPackets addObjectsFromArray:uncompressedPackets ?: @[]];
             }
 
@@ -865,47 +1382,101 @@ NS_ASSUME_NONNULL_BEGIN
     return accumulatedPackets;
 }
 
+static void PGPFlushPartialKeyAccumulator(NSMutableArray<PGPPartialKey *> *partialKeys, NSMutableArray<PGPPacket *> *accumulatedPackets) {
+    if (accumulatedPackets.count > 1) {
+        PGPPacket *first = accumulatedPackets.firstObject;
+        if ((first.tag == PGPPublicKeyPacketTag || first.tag == PGPSecretKeyPacketTag) && ((PGPPublicKeyPacket *)first).isSupported) {
+            [partialKeys addObject:[[PGPPartialKey alloc] initWithPackets:accumulatedPackets]];
+        }
+    }
+    [accumulatedPackets removeAllObjects];
+}
+
+static NSUInteger PGPPeekRawPacketTagAndSpan(NSData *data, NSUInteger position, PGPPacketTag *tagOut) {
+    PGPPacketTag rawTag = 0;
+    UInt32 rawHeaderLength = 0;
+    NSUInteger rawSpan = 0;
+    @try {
+        NSData *framingBody = [PGPPacket readPacketBody:[data subdataWithRange:NSMakeRange(position, data.length - position)] headerLength:&rawHeaderLength consumedBytes:&rawSpan packetTag:&rawTag indeterminateLength:nil];
+        if (!framingBody || rawSpan == 0) {
+            rawSpan = 0;
+        }
+    } @catch (NSException *ignored) {
+        rawSpan = 0;
+    }
+    if (tagOut) {
+        *tagOut = rawTag;
+    }
+    return rawSpan;
+}
+
+static BOOL PGPShouldDiscardPacketAfterMalformedSubkey(PGPPacket *packet) {
+    if ([packet isKindOfClass:PGPSignaturePacket.class]) {
+        PGPSignatureType sigType = ((PGPSignaturePacket *)packet).type;
+        return sigType == PGPSignatureSubkeyBinding ||
+               sigType == PGPSignatureSubkeyRevocation ||
+               sigType == PGPSignaturePrimaryKeyBinding;
+    }
+    return packet.tag == PGPTrustPacketTag || packet.tag == PGPMarkerPacketTag;
+}
+
 + (NSArray<PGPPartialKey *> *)readPartialKeysFromData:(NSData *)messageData {
     let partialKeys = [NSMutableArray<PGPPartialKey *> array];
     let accumulatedPackets = [NSMutableArray<PGPPacket *> array];
     NSUInteger position = 0;
-    NSUInteger consumedBytes = 0;
+    BOOL discardUntilNextPrimary = NO;
+    BOOL discardSubkeySignatures = NO;
 
     while (position < messageData.length) {
         @autoreleasepool {
+            NSUInteger consumedBytes = 0;
             let _Nullable packet = [PGPPacketFactory packetWithData:messageData offset:position consumedBytes:&consumedBytes];
+            NSUInteger advance = consumedBytes > 0 ? consumedBytes : 1;
+
             if (!packet) {
-                position += (consumedBytes > 0) ? consumedBytes : 1;
+                PGPPacketTag rawTag = 0;
+                NSUInteger rawSpan = PGPPeekRawPacketTagAndSpan(messageData, position, &rawTag);
+                if (rawTag == PGPPublicKeyPacketTag || rawTag == PGPSecretKeyPacketTag) {
+                    PGPFlushPartialKeyAccumulator(partialKeys, accumulatedPackets);
+                    discardUntilNextPrimary = YES;
+                    discardSubkeySignatures = NO;
+                    if (rawSpan > 0) { advance = rawSpan; }
+                } else if (rawTag == PGPPublicSubkeyPacketTag || rawTag == PGPSecretSubkeyPacketTag) {
+                    discardSubkeySignatures = YES;
+                    if (rawSpan > 0) { advance = rawSpan; }
+                }
+                position += MIN(advance, messageData.length - position);
                 continue;
             }
 
-            if ((accumulatedPackets.count > 1) && ((packet.tag == PGPPublicKeyPacketTag) || (packet.tag == PGPSecretKeyPacketTag))) {
-                PGPPublicKeyPacket *pubPacket = (PGPPublicKeyPacket*) packet;
-                if ((pubPacket.isSupported) ) {
-                    let partialKey = [[PGPPartialKey alloc] initWithPackets:accumulatedPackets];
-                    [partialKeys addObject:partialKey];
+            BOOL isPrimary = (packet.tag == PGPPublicKeyPacketTag || packet.tag == PGPSecretKeyPacketTag);
+            BOOL isSubkey = (packet.tag == PGPPublicSubkeyPacketTag || packet.tag == PGPSecretSubkeyPacketTag);
+            BOOL shouldAddPacket = YES;
+
+            if (isPrimary) {
+                PGPFlushPartialKeyAccumulator(partialKeys, accumulatedPackets);
+                discardUntilNextPrimary = NO;
+                discardSubkeySignatures = NO;
+            } else if (discardUntilNextPrimary) {
+                shouldAddPacket = NO;
+            } else if (isSubkey) {
+                discardSubkeySignatures = NO;
+            } else if (discardSubkeySignatures) {
+                if (PGPShouldDiscardPacketAfterMalformedSubkey(packet)) {
+                    shouldAddPacket = NO;
+                } else {
+                    discardSubkeySignatures = NO;
                 }
-                [accumulatedPackets removeAllObjects];
             }
 
-            [accumulatedPackets pgp_addObject:packet];
-            position += consumedBytes;
+            if (shouldAddPacket) {
+                [accumulatedPackets pgp_addObject:packet];
+            }
+            position += advance;
         }
     }
 
-    
-    if (accumulatedPackets.count > 1) {
-        for (PGPPacket *p in accumulatedPackets) {
-            if (p.tag == PGPPublicKeyPacketTag || p.tag == PGPSecretKeyPacketTag) {
-                PGPPublicKeyPacket *pubPacket = (PGPPublicKeyPacket*) p;
-                if ((pubPacket.isSupported) ) {
-                    let key = [[PGPPartialKey alloc] initWithPackets:accumulatedPackets];
-                    [partialKeys addObject:key];
-                }
-            }
-        }
-        [accumulatedPackets removeAllObjects];
-    }
+    PGPFlushPartialKeyAccumulator(partialKeys, accumulatedPackets);
 
     return partialKeys;
 }

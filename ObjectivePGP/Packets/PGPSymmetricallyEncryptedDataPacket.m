@@ -59,7 +59,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// Duplicate of -[ObjectivePGPPbject readPacketsFromData:offset:]
 /// to be removed and replaced common call
 - (NSArray<PGPPacket *> *)readPacketsFromData:(NSData *)data offset:(NSUInteger)offsetPosition {
+    return [self readPacketsFromData:data offset:offsetPosition depth:0];
+}
+
+- (NSArray<PGPPacket *> *)readPacketsFromData:(NSData *)data offset:(NSUInteger)offsetPosition depth:(NSUInteger)depth {
+    static const NSUInteger kMaxCompressionNestingDepth = 16;
     let accumulatedPackets = [NSMutableArray<PGPPacket *> array];
+    if (depth > kMaxCompressionNestingDepth) {
+        return accumulatedPackets;
+    }
     NSInteger offset = offsetPosition;
     NSUInteger consumedBytes = 0;
     while (offset < (NSInteger)data.length) {
@@ -67,10 +75,10 @@ NS_ASSUME_NONNULL_BEGIN
             let packet = [PGPPacketFactory packetWithData:data offset:offset consumedBytes:&consumedBytes];
             [accumulatedPackets pgp_addObject:packet];
             
-            // A compressed Packet contains more packets.
+            // A compressed Packet contains more packets (bounded nesting depth prevents stack overflow).
             let _Nullable compressedPacket = PGPCast(packet, PGPCompressedPacket);
-            if (compressedPacket) {
-                let uncompressedPackets = [self readPacketsFromData:compressedPacket.decompressedData offset:0];
+            if (compressedPacket && depth < kMaxCompressionNestingDepth) {
+                let uncompressedPackets = [self readPacketsFromData:compressedPacket.decompressedData offset:0 depth:depth + 1];
                 [accumulatedPackets addObjectsFromArray:uncompressedPackets ?: @[]];
             }
             
@@ -96,6 +104,12 @@ NS_ASSUME_NONNULL_BEGIN
     }
 
     NSUInteger blockSize = [PGPCryptoUtils blockSizeOfSymmetricAlhorithm:sessionKeyAlgorithm];
+    if (blockSize == NSNotFound || blockSize < 2 || blockSize > 32) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported symmetric block size for SED decryption." }];
+        }
+        return @[];
+    }
 
     // The Initial Vector (IV) is specified as all zeros.
     let ivData = [NSMutableData dataWithLength:blockSize];
@@ -103,6 +117,12 @@ NS_ASSUME_NONNULL_BEGIN
     NSUInteger position = 0;
     // preamble + data
     let decryptedData = [PGPCryptoCFB decryptData:self.encryptedData sessionKeyData:sessionKeyData symmetricAlgorithm:sessionKeyAlgorithm iv:ivData syncCFB:YES];
+    if (!decryptedData || decryptedData.length < blockSize + 2) {
+        if (error) {
+            *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Truncated SED decrypted payload." }];
+        }
+        return @[];
+    }
     // full prefix blockSize + 2
     let prefixRandomFullData = [decryptedData subdataWithRange:(NSRange){position, blockSize + 2}];
     position += blockSize + 2;

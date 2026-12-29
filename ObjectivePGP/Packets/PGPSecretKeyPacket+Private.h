@@ -20,6 +20,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable, readwrite) NSData *ivData;
 @property (nonatomic, copy) NSArray<PGPMPI *> *secretMPIs; // decrypted MPI
 @property (nonatomic, nullable, copy) NSData *encryptedMPIPartData; // after decrypt -> secretMPIs
+@property (nonatomic, copy, nullable) NSData *rawSecretKeyData;
+@property (nonatomic, copy, nullable) NSData *v6S2KParamsData;
+- (BOOL)encryptRawSecretWithPassphrase:(NSString *)passphrase argon2EncodedMemory:(UInt8)argon2EncodedMemory error:(NSError * __autoreleasing _Nullable * _Nullable)error;
+@property (nonatomic, assign) UInt8 aeadAlgorithm;
 
 @end
 

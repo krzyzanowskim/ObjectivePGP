@@ -15,6 +15,11 @@
 
 #import <CommonCrypto/CommonCrypto.h>
 #import <CommonCrypto/CommonDigest.h>
+#import <openssl/core_names.h>
+#import <openssl/crypto.h>
+#import <openssl/evp.h>
+#import <openssl/kdf.h>
+#import <openssl/params.h>
 
 #import "NSData+PGPUtils.h"
 #import "NSMutableData+PGPUtils.h"
@@ -30,8 +35,61 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
 @interface PGPS2K ()
 
 @property (nonatomic, copy, readwrite) NSData *salt;
+@property (nonatomic) UInt8 argon2Iterations;
+@property (nonatomic) UInt8 argon2Parallelism;
+@property (nonatomic) UInt8 argon2EncodedMemory;
 
 @end
+
+static NSData * _Nullable PGPArgon2idDeriveKey(NSData *passphrase, NSData *salt, UInt8 iterations, UInt8 parallelism, UInt8 encodedM, NSUInteger keyLength) {
+    if (salt.length != 16 || iterations == 0 || iterations > 64 || parallelism == 0 || parallelism > 64 || keyLength == 0) {
+        return nil;
+    }
+    if (encodedM < 3 || encodedM > 31) {
+        return nil;
+    }
+    uint64_t memKiB = (uint64_t)1 << encodedM;
+    if (memKiB < (uint64_t)8 * parallelism || memKiB > (2ULL * 1024ULL * 1024ULL)) {
+        return nil;
+    }
+    if (memKiB * (uint64_t)iterations > (8ULL * 1024ULL * 1024ULL)) {
+        return nil;
+    }
+
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+    EVP_KDF_CTX *kctx = kdf ? EVP_KDF_CTX_new(kdf) : NULL;
+    if (!kctx) {
+        if (kdf) { EVP_KDF_free(kdf); }
+        return nil;
+    }
+
+    unsigned int iter = iterations;
+    unsigned int lanes = parallelism;
+    unsigned int threads = 1;
+    uint32_t memcost = (uint32_t)memKiB;
+    unsigned int version = 0x13;
+    OSSL_PARAM params[8];
+    int n = 0;
+    const void *passBytes = passphrase.length > 0 ? passphrase.bytes : "";
+    params[n++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD, (void *)passBytes, passphrase.length);
+    params[n++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt.bytes, salt.length);
+    params[n++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_ITER, &iter);
+    params[n++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_ARGON2_LANES, &lanes);
+    params[n++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_THREADS, &threads);
+    params[n++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &memcost);
+    params[n++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_ARGON2_VERSION, &version);
+    params[n] = OSSL_PARAM_construct_end();
+
+    NSMutableData *out = [NSMutableData dataWithLength:keyLength];
+    int ok = EVP_KDF_derive(kctx, out.mutableBytes, keyLength, params);
+    EVP_KDF_CTX_free(kctx);
+    EVP_KDF_free(kdf);
+    if (ok != 1) {
+        OPENSSL_cleanse(out.mutableBytes, out.length);
+        return nil;
+    }
+    return out;
+}
 
 @implementation PGPS2K
 
@@ -39,8 +97,11 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
     if ((self = [super init])) {
         _specifier = specifier;
         _hashAlgorithm = hashAlgorithm;
-        _salt = [PGPCryptoUtils randomData:PGP_SALT_SIZE];
+        _salt = [PGPCryptoUtils randomData:specifier == PGPS2KSpecifierArgon2 ? 16 : PGP_SALT_SIZE];
         _iterationsCount = PGP_DEFAULT_ITERATIONS_COUNT;
+        _argon2Iterations = 3;
+        _argon2Parallelism = 4;
+        _argon2EncodedMemory = 16;
     }
     return self;
 }
@@ -61,115 +122,139 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
 
     // string-to-key specifier is being given
     NSUInteger position = startingPosition;
-    [data getBytes:&_specifier range:(NSRange){position, 1}];
+    if (startingPosition > data.length || data.length - startingPosition < 2) {
+        return startingPosition;
+    }
+    PGPS2KSpecifier parsedSpecifier = PGPS2KSpecifierSimple;
+    [data getBytes:&parsedSpecifier range:(NSRange){position, 1}];
     position = position + 1;
 
-    // this is not documented, but now I need to read S2K key specified by s2kSpecifier
-    // 3.7.1.1.  Simple S2K
+    if (parsedSpecifier == PGPS2KSpecifierArgon2) {
+        if (data.length - position < 19) {
+            return startingPosition;
+        }
+        _specifier = parsedSpecifier;
+        self.salt = [data subdataWithRange:NSMakeRange(position, 16)];
+        position = position + 16;
+        [data getBytes:&_argon2Iterations range:(NSRange){position, 1}];
+        position = position + 1;
+        [data getBytes:&_argon2Parallelism range:(NSRange){position, 1}];
+        position = position + 1;
+        [data getBytes:&_argon2EncodedMemory range:(NSRange){position, 1}];
+        position = position + 1;
+        return position;
+    }
 
     // Octet  1:        hash algorithm
-    [data getBytes:&_hashAlgorithm range:(NSRange){position, 1}];
+    PGPHashAlgorithm parsedHash = PGPHashUnknown;
+    [data getBytes:&parsedHash range:(NSRange){position, 1}];
     position = position + 1;
 
+    if (parsedSpecifier == PGPS2KSpecifierSimple) {
+        _specifier = parsedSpecifier;
+        _hashAlgorithm = parsedHash;
+        return position;
+    }
+
     // Octets 2-9:      8-octet salt value
-    if (self.specifier == PGPS2KSpecifierSalted || self.specifier == PGPS2KSpecifierIteratedAndSalted) {
-        // read salt 8 bytes
+    if (parsedSpecifier == PGPS2KSpecifierSalted || parsedSpecifier == PGPS2KSpecifierIteratedAndSalted) {
+        NSUInteger needed = PGP_SALT_SIZE + (parsedSpecifier == PGPS2KSpecifierIteratedAndSalted ? 1 : 0);
+        if (data.length - position < needed) {
+            return startingPosition;
+        }
+        _specifier = parsedSpecifier;
+        _hashAlgorithm = parsedHash;
         self.salt = [data subdataWithRange:(NSRange){position, PGP_SALT_SIZE}];
         position = position + self.salt.length;
-    }
-
-    // Octet  10:       count, a one-octet, coded value
-    if (_specifier == PGPS2KSpecifierIteratedAndSalted) {
-        [data getBytes:&self->_iterationsCount range:(NSRange){position, 1}];
-        position = position + 1;
-    }
-
-    if (self.specifier == PGPS2KSpecifierGnuDummy || self.specifier == PGPS2KSpecifierDivertToCard) {
-        // read 3 bytes, and check if it's "GNU" followed by 0x01 || 0x02
-        let gnuMarkerSize = 4;
-        let gnuString = [[NSString alloc] initWithData:[data subdataWithRange:(NSRange){position, gnuMarkerSize - 1}] encoding:NSASCIIStringEncoding];
-        if (PGPEqualObjects(gnuString,@"GNU")) {
-            position = position + gnuMarkerSize;
-        } else {
-            PGPLogWarning(@"Unknown S2K");
+        if (parsedSpecifier == PGPS2KSpecifierIteratedAndSalted) {
+            UInt8 countByte = 0;
+            [data getBytes:&countByte range:(NSRange){position, 1}];
+            self->_iterationsCount = countByte;
+            position = position + 1;
         }
+        return position;
     }
 
-    return position;
+    if (parsedSpecifier == PGPS2KSpecifierGnuDummy || parsedSpecifier == PGPS2KSpecifierDivertToCard) {
+        // read 3 bytes, and check if it's "GNU" followed by 0x01 || 0x02
+        const NSUInteger gnuMarkerSize = 4;
+        if (data.length - position < gnuMarkerSize) {
+            return startingPosition;
+        }
+        let gnuString = [[NSString alloc] initWithData:[data subdataWithRange:(NSRange){position, gnuMarkerSize - 1}] encoding:NSASCIIStringEncoding];
+        if (PGPEqualObjects(gnuString, @"GNU")) {
+            _specifier = parsedSpecifier;
+            _hashAlgorithm = parsedHash;
+            position = position + gnuMarkerSize;
+            return position;
+        }
+        PGPLogWarning(@"Unknown S2K");
+        return startingPosition;
+    }
+
+    PGPLogWarning(@"Unsupported S2K specifier %@", @(parsedSpecifier));
+    return startingPosition;
 }
 
 - (UInt32)codedIterationsCount {
-    if (self.iterationsCount > 65011712) {
-        return 255;
-    }
-
-    return ((UInt32)16 + (self.iterationsCount & 15)) << ((self.iterationsCount >> 4) + 6);
+    UInt8 c = (UInt8)MIN(self.iterationsCount, (UInt32)255);
+    return ((UInt32)16 + (c & 15)) << ((c >> 4) + 6);
 }
 
 - (nullable NSData *)buildKeyDataForPassphrase:(NSData *)passphrase prefix:(nullable NSData *)prefix salt:(NSData *)salt codedCount:(UInt32)codedCount {
+    NSMutableData *secretBuf = nil;
     PGPUpdateBlock updateBlock = nil;
     switch (self.specifier) {
         case PGPS2KSpecifierGnuDummy:
             // no secret key
             break;
         case PGPS2KSpecifierSimple: {
-            let data = [NSMutableData dataWithData:prefix ?: [NSData data]];
-            [data pgp_appendData:passphrase];
-
-            // passphrase
+            secretBuf = [NSMutableData dataWithData:prefix ?: [NSData data]];
+            [secretBuf pgp_appendData:passphrase];
             updateBlock = ^(NS_NOESCAPE void (^update)(const void *data, int length)) {
-                update(data.bytes, (int)data.length);
+                update(secretBuf.bytes, (int)secretBuf.length);
             };
         } break;
         case PGPS2KSpecifierSalted: {
-            // salt + passphrase
-            // This includes a "salt" value in the S2K specifier -- some arbitrary
-            // data -- that gets hashed along with the passphrase string, to help
-            // prevent dictionary attacks.
-            let data = [NSMutableData dataWithData:prefix ?: [NSData data]];
-            [data appendData:salt];
-            [data pgp_appendData:passphrase];
-
+            secretBuf = [NSMutableData dataWithData:prefix ?: [NSData data]];
+            [secretBuf appendData:salt];
+            [secretBuf pgp_appendData:passphrase];
             updateBlock = ^(NS_NOESCAPE void (^update)(const void *data, int length)) {
-                update(data.bytes, (int)data.length);
+                update(secretBuf.bytes, (int)secretBuf.length);
             };
         } break;
         case PGPS2KSpecifierIteratedAndSalted: {
-            // iterated (salt + passphrase)
-            let data = [NSMutableData dataWithData:salt];
-            [data pgp_appendData:passphrase];
-
+            secretBuf = [NSMutableData dataWithData:salt];
+            [secretBuf pgp_appendData:passphrase];
             updateBlock = ^(NS_NOESCAPE void (^update)(const void *data, int length)) {
-                // prefix first
-                update(prefix.bytes, (int)prefix.length);
-
-                // then iterate
-                int iterations = 0;
-                while (iterations * data.length < codedCount) {
-                    @autoreleasepool {
-                        let nextTotalLength = (iterations + 1) * data.length;
-                        if (nextTotalLength > codedCount) {
-                            let totalLength = iterations * data.length;
-                            let remainder = [data subdataWithRange:(NSRange){0, codedCount - totalLength}];
-                            update(remainder.bytes, (int)remainder.length);
-                        } else {
-                            update(data.bytes, (int)data.length);
-                        }
-                        iterations++;
+                if (prefix.length > 0) {
+                    update(prefix.bytes, (int)prefix.length);
+                }
+                // RFC 9580 §3.7.1.3: if count <= (salt + passphrase).length, hash full (salt + passphrase) once
+                if (secretBuf.length == 0) {
+                    return;
+                }
+                if (codedCount <= secretBuf.length) {
+                    update(secretBuf.bytes, (int)secretBuf.length);
+                } else {
+                    NSUInteger remaining = codedCount;
+                    while (remaining > 0) {
+                        NSUInteger chunkLen = MIN(remaining, secretBuf.length);
+                        update(secretBuf.bytes, (int)chunkLen);
+                        remaining -= chunkLen;
                     }
                 }
             };
         } break;
         default:
-            // unknown or unsupported
             break;
     }
 
-    if (updateBlock) {
-        return PGPCalculateHash(self.hashAlgorithm, updateBlock);
+    NSData *result = updateBlock ? PGPCalculateHash(self.hashAlgorithm, updateBlock) : nil;
+    if (secretBuf) {
+        OPENSSL_cleanse(secretBuf.mutableBytes, secretBuf.length);
     }
-
-    return nil;
+    return result;
 }
 
 /**
@@ -187,14 +272,18 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
     PGPAssertClass(passphrase, NSString);
 
     let passphraseData = [passphrase dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger keySize = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:symmetricAlgorithm];
+    if (keySize == 0 || keySize == NSNotFound || keySize > 32) {
+        return nil;
+    }
+    if (self.specifier == PGPS2KSpecifierArgon2) {
+        return PGPArgon2idDeriveKey(passphraseData, self.salt, self.argon2Iterations, self.argon2Parallelism, self.argon2EncodedMemory, keySize);
+    }
     var hashData = [self buildKeyDataForPassphrase:passphraseData prefix:nil salt:self.salt codedCount:self.codedIterationsCount];
     if (!hashData) {
         return nil;
     }
 
-    // Keysize
-    NSUInteger keySize = [PGPCryptoUtils keySizeOfSymmetricAlgorithm:symmetricAlgorithm];
-    NSAssert(keySize <= 32, @"invalid keySize");
 
     /*
      If the hash size is less than the key size, multiple instances of the
@@ -205,19 +294,14 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
      octets of zeros, and so forth).
      */
     if (hashData.length < keySize) {
-        var level = 1;
         Byte zero = 0;
         let prefix = [NSMutableData data];
         let expandedHashData = [NSMutableData dataWithData:hashData];
         while (expandedHashData.length < keySize) {
-            for (int i = 0; i < level; i++) {
-                [prefix appendBytes:&zero length:1];
-            }
+            [prefix appendBytes:&zero length:1];
 
             let prefixedHashData = [self buildKeyDataForPassphrase:passphraseData prefix:prefix salt:self.salt codedCount:self.codedIterationsCount];
             [expandedHashData appendData:prefixedHashData];
-
-            level++;
         }
         hashData = expandedHashData;
     }
@@ -231,6 +315,19 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
     NSMutableData *data = [NSMutableData data];
     [data appendBytes:&_specifier length:1];
+    if (self.specifier == PGPS2KSpecifierArgon2) {
+        if (self.salt.length != 16) {
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorGeneral userInfo:@{ NSLocalizedDescriptionKey: @"Argon2 S2K requires a 16-octet salt" }];
+            }
+            return nil;
+        }
+        [data appendData:self.salt];
+        [data appendBytes:&self->_argon2Iterations length:1];
+        [data appendBytes:&self->_argon2Parallelism length:1];
+        [data appendBytes:&self->_argon2EncodedMemory length:1];
+        return data;
+    }
     [data appendBytes:&_hashAlgorithm length:1];
 
     if (self.specifier == PGPS2KSpecifierSalted || self.specifier == PGPS2KSpecifierIteratedAndSalted) {
@@ -238,17 +335,61 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
     }
 
     if (self.specifier == PGPS2KSpecifierIteratedAndSalted) {
-        if (self.iterationsCount == 0) {
+        if (self.iterationsCount > 255) {
             if (error) {
-                *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"Unexpected count: 0" }];
+                *error = [NSError errorWithDomain:PGPErrorDomain code:0 userInfo:@{ NSLocalizedDescriptionKey: @"Invalid S2K count octet" }];
             }
             return nil;
         }
-
-        [data appendBytes:&self->_iterationsCount length:1];
+        uint8_t countOctet = (uint8_t)self->_iterationsCount;
+        [data appendBytes:&countOctet length:1];
     }
 
     return data;
+}
+
+#pragma mark - isEqual
+
+- (BOOL)isEqual:(id)other {
+    if (self == other) { return YES; }
+    if (![other isKindOfClass:self.class]) { return NO; }
+    PGPS2K *s2k = (PGPS2K *)other;
+    if (self.specifier != s2k.specifier) { return NO; }
+    if (self.specifier == PGPS2KSpecifierArgon2) {
+        return PGPEqualObjects(self.salt, s2k.salt) &&
+               self.argon2Iterations == s2k.argon2Iterations &&
+               self.argon2Parallelism == s2k.argon2Parallelism &&
+               self.argon2EncodedMemory == s2k.argon2EncodedMemory;
+    }
+    if (self.hashAlgorithm != s2k.hashAlgorithm) { return NO; }
+    if (self.specifier == PGPS2KSpecifierSalted || self.specifier == PGPS2KSpecifierIteratedAndSalted) {
+        if (!PGPEqualObjects(self.salt, s2k.salt)) { return NO; }
+    }
+    if (self.specifier == PGPS2KSpecifierIteratedAndSalted) {
+        return self.iterationsCount == s2k.iterationsCount;
+    }
+    return YES;
+}
+
+- (NSUInteger)hash {
+    NSUInteger prime = 31;
+    NSUInteger result = 1;
+    result = prime * result + self.specifier;
+    if (self.specifier == PGPS2KSpecifierArgon2) {
+        result = prime * result + self.salt.hash;
+        result = prime * result + self.argon2Iterations;
+        result = prime * result + self.argon2Parallelism;
+        result = prime * result + self.argon2EncodedMemory;
+    } else {
+        result = prime * result + self.hashAlgorithm;
+        if (self.specifier == PGPS2KSpecifierSalted || self.specifier == PGPS2KSpecifierIteratedAndSalted) {
+            result = prime * result + self.salt.hash;
+        }
+        if (self.specifier == PGPS2KSpecifierIteratedAndSalted) {
+            result = prime * result + self.iterationsCount;
+        }
+    }
+    return result;
 }
 
 #pragma mark - NSCopying
@@ -257,6 +398,9 @@ static const unsigned int PGP_DEFAULT_ITERATIONS_COUNT = 215;
     let duplicate = PGPCast([[self.class allocWithZone:zone] initWithSpecifier:self.specifier hashAlgorithm:self.hashAlgorithm], PGPS2K);
     duplicate.salt = [self.salt copyWithZone:zone];
     duplicate.iterationsCount = self.iterationsCount;
+    duplicate.argon2Iterations = self.argon2Iterations;
+    duplicate.argon2Parallelism = self.argon2Parallelism;
+    duplicate.argon2EncodedMemory = self.argon2EncodedMemory;
     return duplicate;
 }
 

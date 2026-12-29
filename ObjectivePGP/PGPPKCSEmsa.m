@@ -11,6 +11,7 @@
 #import "PGPMacros+Private.h"
 #import "PGPCryptoUtils.h"
 #import "PGPTypes.h"
+#import "PGPCryptoHash.h"
 
 static UInt8 prefix_md5[] = {0x30, 0x20, 0x30, 0x0C, 0x06, 0x08, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x05, 0x05, 0x00, 0x04, 0x10};
 
@@ -23,6 +24,10 @@ static UInt8 prefix_sha256[] = {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 
 static UInt8 prefix_sha384[] = {0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30};
 
 static UInt8 prefix_sha512[] = {0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40};
+
+static UInt8 prefix_sha3_256[] = {0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08, 0x05, 0x00, 0x04, 0x20};
+
+static UInt8 prefix_sha3_512[] = {0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0A, 0x05, 0x00, 0x04, 0x40};
 
 static UInt8 prefix_ripemd160[] = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x24, 0x03, 0x02, 0x01, 0x05, 0x00, 0x04, 0x14};
 
@@ -75,9 +80,31 @@ static UInt8 prefix_ripemd160[] = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x2
             [tData appendData:hashPrefixData];
             [tData appendData:m.pgp_RIPEMD160];
         } break;
+        case PGPHashSHA3_256: {
+            NSData *hashPrefixData = [NSData dataWithBytes:prefix_sha3_256 length:sizeof(prefix_sha3_256)];
+            [tData appendData:hashPrefixData];
+            NSData *digest = [m pgp_HashedWithAlgorithm:PGPHashSHA3_256];
+            if (!digest) {
+                if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"SHA3-256 hash failed" }]; }
+                return nil;
+            }
+            [tData appendData:digest];
+        } break;
+        case PGPHashSHA3_512: {
+            NSData *hashPrefixData = [NSData dataWithBytes:prefix_sha3_512 length:sizeof(prefix_sha3_512)];
+            [tData appendData:hashPrefixData];
+            NSData *digest = [m pgp_HashedWithAlgorithm:PGPHashSHA3_512];
+            if (!digest) {
+                if (error) { *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"SHA3-512 hash failed" }]; }
+                return nil;
+            }
+            [tData appendData:digest];
+        } break;
         default:
-            NSAssert(false, @"Missing implementation");
-            break;
+            if (error) {
+                *error = [NSError errorWithDomain:PGPErrorDomain code:PGPErrorInvalidMessage userInfo:@{ NSLocalizedDescriptionKey: @"Unsupported hash algorithm for RSA EMSA-PKCS1-v1_5" }];
+            }
+            return nil;
     }
 
     if (emLength < tData.length + 11) {

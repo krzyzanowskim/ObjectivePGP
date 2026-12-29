@@ -48,7 +48,23 @@ NS_ASSUME_NONNULL_BEGIN
         }
         return nil;
     }
-    // parse header and get actual header data
+    NSUInteger localConsumed = 0;
+    @try {
+        PGPPacket *packet = [self packetWithDataUnchecked:packetData offset:offset consumedBytes:&localConsumed];
+        if (consumedBytes) {
+            *consumedBytes = localConsumed;
+        }
+        return packet;
+    } @catch (NSException *exception) {
+        PGPLogWarning(@"Discarding malformed OpenPGP packet (exception %@: %@)", exception.name, exception.reason);
+        if (consumedBytes) {
+            *consumedBytes = localConsumed > 0 ? localConsumed : 1;
+        }
+        return nil;
+    }
+}
+
++ (nullable PGPPacket *)packetWithDataUnchecked:(NSData *)packetData offset:(NSUInteger)offset consumedBytes:(nullable NSUInteger *)consumedBytes {
     PGPPacketTag packetTag = 0;
     UInt32 headerLength = 0;
     BOOL indeterminateLength = NO;
@@ -57,9 +73,7 @@ NS_ASSUME_NONNULL_BEGIN
     if (!packetBodyData) {
       return nil;
     }
-    let packetHeaderData = [packetData subdataWithRange:(NSRange){offset, headerLength}];
-
-    if (packetHeaderData.length > 0) {
+    if (headerLength > 0) {
         // Analyze body0
         PGPPacket *packet = nil;
         switch (packetTag) {
@@ -115,6 +129,9 @@ NS_ASSUME_NONNULL_BEGIN
                 // Such a packet MUST be ignored when received.
                 packet = [PGPMarkerPacket packetWithBody:packetBodyData];
                 break;
+            case PGPPaddingPacketTag:
+                // RFC 9580 §5.14: Padding packets MUST be ignored when received.
+                return nil;
             case PGPExperimentalPacketTag1:
             case PGPExperimentalPacketTag2:
             case PGPExperimentalPacketTag3:

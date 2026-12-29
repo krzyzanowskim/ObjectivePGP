@@ -37,7 +37,7 @@ NS_ASSUME_NONNULL_BEGIN
 }
 
 - (NSString *)userID {
-    return self.userIDPacket.userID;
+    return self.userIDPacket.userID ?: @"";
 }
 
 - (nullable NSData *)image {

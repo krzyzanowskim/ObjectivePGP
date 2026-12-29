@@ -32,6 +32,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 @implementation PGPSignatureSubpacket
 
+@synthesize value = _value;
+
+- (nullable id<NSObject, NSCopying>)value {
+    return _value;
+}
+
+- (void)setValue:(nullable id<NSObject, NSCopying>)value {
+    _value = [value copyWithZone:nil];
+    _parsedBodyData = nil;
+}
+
 - (instancetype)initWithType:(PGPSignatureSubpacketType)type andValue:(nullable id<NSObject, NSCopying>)value {
     if ((self = [super init])) {
         _type = type;
@@ -44,6 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
     if (self = [self initWithType:header.type andValue:nil]) {
         _length = header.headerLength + header.bodyLength;
         [self parseSubpacketBody:subPacketBodyData];
+        _parsedBodyData = [subPacketBodyData copy];
     }
     return self;
 }
@@ -57,6 +69,37 @@ NS_ASSUME_NONNULL_BEGIN
     return ((1 << 7) & self.type) ? YES : NO;
 }
 
++ (BOOL)isSupportedCriticalSubpacketType:(PGPSignatureSubpacketType)type {
+    switch (type & 0x7F) {
+        case PGPSignatureSubpacketTypeSignatureCreationTime:
+        case PGPSignatureSubpacketTypeSignatureExpirationTime:
+        case PGPSignatureSubpacketTypeExportableCertification:
+        case PGPSignatureSubpacketTypeKeyExpirationTime:
+        case PGPSignatureSubpacketTypePreferredSymetricAlgorithm:
+        case PGPSignatureSubpacketTypeIssuerKeyID:
+        case PGPSignatureSubpacketTypePreferredHashAlgorithm:
+        case PGPSignatureSubpacketTypePreferredCompressionAlgorithm:
+        case PGPSignatureSubpacketTypeKeyServerPreference:
+        case PGPSignatureSubpacketTypePreferredKeyServer:
+        case PGPSignatureSubpacketTypePrimaryUserID:
+        case PGPSignatureSubpacketTypePolicyURI:
+        case PGPSignatureSubpacketTypeKeyFlags:
+        case PGPSignatureSubpacketTypeSignerUserID:
+        case PGPSignatureSubpacketTypeReasonForRevocation:
+        case PGPSignatureSubpacketTypeFeatures:
+        case PGPSignatureSubpacketTypeEmbeddedSignature:
+        case PGPSignatureSubpacketTypeIssuerFingerprint:
+        case PGPSignatureSubpacketTypePreferredAEADCiphersuites:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
++ (BOOL)isKnownSubpacketType:(PGPSignatureSubpacketType)type {
+    return [self isSupportedCriticalSubpacketType:type];
+}
+
 /**
  *  5.2.3.1.  Signature Subpacket Specification
  *
@@ -68,18 +111,34 @@ NS_ASSUME_NONNULL_BEGIN
         {
             //  5.2.3.4.  Signature Creation Time
             //  Signature Creation Time MUST be present in the hashed area.
-            self.value = [PGPSignatureSubpacketCreationTime packetWithData:packetBodyData].value;
+            if (packetBodyData.length == 4) {
+                self.value = [PGPSignatureSubpacketCreationTime packetWithData:packetBodyData].value;
+            } else {
+                self.value = nil;
+            }
         } break;
         case PGPSignatureSubpacketTypeEmbeddedSignature: {
             //  5.2.3.26.  Embedded Signature
             // TODO: such a mess with subpackets. Needs refactor: specific subpacket inherit from the PGPSignatureSubpacket and implements import/export
-            self.value = [PGPSignatureSubpacketEmbeddedSignature packetWithData:packetBodyData];
+            if (packetBodyData.length == 0) {
+                self.value = nil;
+                break;
+            }
+            @try {
+                self.value = [PGPSignatureSubpacketEmbeddedSignature packetWithData:packetBodyData];
+            } @catch (NSException *ignored) {
+                self.value = nil;
+            }
         } break;
         case PGPSignatureSubpacketTypeSignatureExpirationTime: // NSNumber
         case PGPSignatureSubpacketTypeKeyExpirationTime: {
             //  5.2.3.10. Signature Expiration Time
             //  5.2.3.6.  Key Expiration Time
             //   The validity period of the signature or key
+            if (packetBodyData.length != 4) {
+                self.value = nil;
+                break;
+            }
             UInt32 validityPeriodTime = 0;
             [packetBodyData getBytes:&validityPeriodTime length:4];
             validityPeriodTime = CFSwapInt32BigToHost(validityPeriodTime);
@@ -99,6 +158,10 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPSignatureSubpacketTypeExportableCertification: // NSNumber BOOL
         {
             // 5.2.3.11.  Exportable Certification
+            if (packetBodyData.length < 1) {
+                self.value = nil;
+                break;
+            }
             UInt8 exportableValue = 0;
             [packetBodyData getBytes:&exportableValue length:1];
             self.value = @(exportableValue);
@@ -106,6 +169,10 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPSignatureSubpacketTypePrimaryUserID: // NSNumber BOOL
         {
             // 5.2.3.19.  Primary User ID
+            if (packetBodyData.length < 1) {
+                self.value = nil;
+                break;
+            }
             UInt8 primaryUserIDValue = 0;
             [packetBodyData getBytes:&primaryUserIDValue length:1];
             self.value = @(primaryUserIDValue);
@@ -119,6 +186,10 @@ NS_ASSUME_NONNULL_BEGIN
         } break;
         case PGPSignatureSubpacketTypeReasonForRevocation: // NSNumber
         {
+            if (packetBodyData.length < 1) {
+                self.value = nil;
+                break;
+            }
             UInt8 revocationCode = 0;
             [packetBodyData getBytes:&revocationCode length:1];
             self.value = @(revocationCode);
@@ -188,7 +259,7 @@ NS_ASSUME_NONNULL_BEGIN
             // If this subpacket is not included, ZIP is preferred.
             NSMutableArray *algorithmsArray = [NSMutableArray array];
 
-            for (UInt8 i = 0; i < packetBodyData.length; i++) {
+            for (NSUInteger i = 0; i < packetBodyData.length; i++) {
                 PGPCompressionAlgorithm algorithm = PGPCompressionUncompressed;
                 [packetBodyData getBytes:&algorithm range:(NSRange){i, 1}];
                 [algorithmsArray addObject:@(algorithm)];
@@ -200,7 +271,9 @@ NS_ASSUME_NONNULL_BEGIN
         {
             // 5.2.3.17.  Key Server Preferences
             PGPKeyServerPreferenceFlags flag = PGPKeyServerPreferenceUnknown;
-            [packetBodyData getBytes:&flag length:MIN((NSUInteger)8, packetBodyData.length)];
+            if (packetBodyData.length > 0) {
+                [packetBodyData getBytes:&flag length:sizeof(flag)];
+            }
 
             NSMutableArray *flagsArray = [NSMutableArray array];
             if (flag & PGPKeyServerPreferenceNoModify) {
@@ -226,17 +299,22 @@ NS_ASSUME_NONNULL_BEGIN
             self.value = packetBodyData;
         } break;
         default:
-            if (self.type & 0x80) {
-                PGPLogWarning(@"Unsupported critical subpacket type %d", self.type);
-            } else {
-                PGPLogDebug(@"Unsupported subpacket type %d", self.type);
+            if (![PGPSignatureSubpacket isKnownSubpacketType:self.type]) {
+                if (self.type & 0x80) {
+                    PGPLogWarning(@"Unsupported critical subpacket type %d", self.type);
+                } else {
+                    PGPLogDebug(@"Unsupported subpacket type %d", self.type);
+                }
             }
             self.value = packetBodyData;
             break;
     }
 }
 
-+ (PGPSignatureSubpacketHeader *)subpacketHeaderFromData:(NSData *)headerData {
++ (nullable PGPSignatureSubpacketHeader *)subpacketHeaderFromData:(NSData *)headerData {
+    if (headerData.length < 2) {
+        return nil;
+    }
     NSUInteger position = 0;
 
     UInt8 lengthOctets = 0;
@@ -245,21 +323,16 @@ NS_ASSUME_NONNULL_BEGIN
     // The length includes the type octet but not this length.  Its format
     // is similar to the "new" format packet header lengths, but cannot have Partial Body Lengths.
     [PGPPacketHeader getLengthFromNewFormatOctets:headerData bodyLength:&subpacketLength bytesCount:&lengthOctets isPartial:nil];
+    if (lengthOctets == 0 || subpacketLength == 0 || subpacketLength == NSNotFound || (NSUInteger)lengthOctets >= headerData.length) {
+        return nil;
+    }
     position = position + lengthOctets;
 
-    // TODO: Bit 7 of the subpacket type is the "critical" bit.
+    // Bit 7 of the subpacket type is the "critical" bit.
     PGPSignatureSubpacketType subpacketType = PGPSignatureSubpacketTypeUnknown;
     [headerData getBytes:&subpacketType range:(NSRange){position, 1}];
     lengthOctets += 1;
 
-    // Note: "The length includes the type octet but not this length"
-    // Example: 02 19 01
-    // length 0x02 = 2
-    // type 0x19   = 25
-    // body: 0x01  = 1
-    // so... given body length is = 2 but body length is in fact = 1
-    // this is because given body length include type octet which is from header namespace, not body really.
-    // I'm drunk, or person who defined it this way was drunk.
     subpacketLength = subpacketLength - 1;
 
     let subpacketHeader = [[PGPSignatureSubpacketHeader alloc] init];
@@ -273,6 +346,16 @@ NS_ASSUME_NONNULL_BEGIN
 #pragma mark - PGPExportable
 
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error {
+    if (self.parsedBodyData) {
+        NSMutableData *rawBody = [NSMutableData data];
+        PGPSignatureSubpacketType rawType = self.type;
+        [rawBody appendBytes:&rawType length:1];
+        [rawBody appendData:self.parsedBodyData];
+        NSMutableData *out = [NSMutableData data];
+        [out appendData:[PGPPacketHeader buildNewFormatLengthDataForData:rawBody]];
+        [out appendData:rawBody];
+        return out;
+    }
     NSMutableData *data = [NSMutableData data];
 
     // subpacket type
@@ -289,7 +372,7 @@ NS_ASSUME_NONNULL_BEGIN
         case PGPSignatureSubpacketTypeEmbeddedSignature: // PGPSignature
         {
             let subpacketEmbeddedSignature = PGPCast(self.value, PGPSignatureSubpacketEmbeddedSignature);
-            return [subpacketEmbeddedSignature export:error];
+            return [subpacketEmbeddedSignature exportWithType:self.type error:error];
         } break;
         case PGPSignatureSubpacketTypeSignatureExpirationTime: // NSNumber
         case PGPSignatureSubpacketTypeKeyExpirationTime: {
@@ -409,13 +492,17 @@ NS_ASSUME_NONNULL_BEGIN
             [data appendData:fpData];
         } break;
         default:
-            if (self.type & 0x80) {
-                PGPLogDebug(@"Unsupported critical subpacket type %d", self.type);
-            } else {
-                PGPLogDebug(@"Unsupported subpacket type %d", self.type);
+            if (![PGPSignatureSubpacket isKnownSubpacketType:self.type]) {
+                if (self.type & 0x80) {
+                    PGPLogDebug(@"Unsupported critical subpacket type %d", self.type);
+                } else {
+                    PGPLogDebug(@"Unsupported subpacket type %d", self.type);
+                }
             }
             let unsupportedValueData = PGPCast(self.value, NSData);
-            [data appendData:unsupportedValueData];
+            if (unsupportedValueData) {
+                [data appendData:unsupportedValueData];
+            }
             break;
     }
 
@@ -441,7 +528,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)isEqualToSignatureSubpacket:(PGPSignatureSubpacket *)packet {
     return  self.type == packet.type &&
             self.length == packet.length &&
-            PGPEqualObjects(self.value, packet.value);
+            PGPEqualObjects(self.value, packet.value) &&
+            PGPEqualObjects(self.parsedBodyData, packet.parsedBodyData);
 }
 
 - (NSUInteger)hash {
@@ -450,13 +538,17 @@ NS_ASSUME_NONNULL_BEGIN
     result = prime * result + self.type;
     result = prime * result + self.length;
     result = prime * result + self.value.hash;
+    result = prime * result + self.parsedBodyData.hash;
     return result;
 }
 
 #pragma mark - NSCopying
 
 - (instancetype)copyWithZone:(nullable NSZone * __unused)zone {
-    return [[PGPSignatureSubpacket alloc] initWithType:self.type andValue:self.value];
+    PGPSignatureSubpacket *c = [[PGPSignatureSubpacket alloc] initWithType:self.type andValue:self.value];
+    c.parsedBodyData = self.parsedBodyData;
+    c.length = self.length;
+    return c;
 }
 
 @end
