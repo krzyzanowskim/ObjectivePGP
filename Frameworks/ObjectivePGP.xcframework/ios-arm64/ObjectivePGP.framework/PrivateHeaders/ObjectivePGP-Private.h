@@ -76,3 +76,6 @@ FOUNDATION_EXPORT const unsigned char ObjectivePGPVersionString[];
 #import <ObjectivePGP/PGPBigNum+Private.h>
 #import <ObjectivePGP/PGPPartialKey+Private.h>
 #import <ObjectivePGP/PGPSignatureSubpacketEmbeddedSignature.h>
+#import <ObjectivePGP/PGPCompositeKEM.h>
+#import <ObjectivePGP/PGPPQCSignatures.h>
+#import <ObjectivePGP/PGPAEAD.h>

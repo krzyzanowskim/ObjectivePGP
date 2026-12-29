@@ -28,7 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (NSData *)dataWithValue:(NSValue *)value;
 
-- (NSData *)pgp_HashedWithAlgorithm:(PGPHashAlgorithm)hashAlgorithm;
+- (nullable NSData *)pgp_HashedWithAlgorithm:(PGPHashAlgorithm)hashAlgorithm;
 
 - (NSData *)pgp_reversed;
 - (NSData *)pgp_PKCS5Padded;

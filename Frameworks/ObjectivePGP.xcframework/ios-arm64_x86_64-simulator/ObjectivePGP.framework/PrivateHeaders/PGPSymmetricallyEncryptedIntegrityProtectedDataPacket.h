@@ -16,8 +16,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PGPSymmetricallyEncryptedIntegrityProtectedDataPacket : PGPSymmetricallyEncryptedDataPacket
 
 @property (nonatomic, readonly) NSUInteger version;
+@property (nonatomic, readonly) PGPSymmetricAlgorithm v2SymmetricAlgorithm;
 
 - (BOOL)encrypt:(NSData *)literalPacketData symmetricAlgorithm:(PGPSymmetricAlgorithm)sessionKeyAlgorithm sessionKeyData:(NSData *)sessionKeyData error:(NSError * __autoreleasing *)error;
+- (BOOL)encryptV2WithData:(NSData *)data symmetricAlgorithm:(PGPSymmetricAlgorithm)symmetricAlgorithm sessionKeyData:(NSData *)sessionKeyData error:(NSError * __autoreleasing _Nullable *)error;
+- (BOOL)encryptV2WithData:(NSData *)data symmetricAlgorithm:(PGPSymmetricAlgorithm)symmetricAlgorithm aeadAlgorithm:(UInt8)aeadAlgorithm sessionKeyData:(NSData *)sessionKeyData error:(NSError * __autoreleasing _Nullable *)error;
 - (NSArray<PGPPacket *> *)decryptWithSessionKeyAlgorithm:(PGPSymmetricAlgorithm)sessionKeyAlgorithm sessionKeyData:(NSData *)sessionKeyData error:(NSError * __autoreleasing _Nullable *)error;
 
 @end

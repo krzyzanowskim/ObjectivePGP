@@ -10,13 +10,16 @@
 
 NS_SWIFT_NAME(Fingerprint) @interface PGPFingerprint : NSObject
 
-@property (nonatomic, copy) NSData *hashedData;
-@property (nonatomic, copy) NSData *keyData;
+@property (nonatomic, copy) NSData * _Null_unspecified hashedData;
+@property (nonatomic, copy) NSData * _Null_unspecified keyData;
+@property (nonatomic, assign) UInt8 version;
 
-- (instancetype)initWithData:(NSData *)data;
-- (NSString *)description;
+- (instancetype _Null_unspecified)initWithData:(NSData * _Null_unspecified)data;
+- (NSString * _Null_unspecified)description;
 - (NSUInteger)hashLength;
 
-- (NSData*)exportV4HashedData;
+- (nullable NSData *)exportV4HashedData;
+- (nonnull instancetype)initWithVersion:(UInt8)version hashedData:(nonnull NSData *)hashedData keyData:(nonnull NSData *)keyData;
+- (nonnull NSData *)exportFingerprintSubpacketData;
 
 @end

@@ -17,6 +17,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSUInteger)blockSizeOfSymmetricAlhorithm:(PGPSymmetricAlgorithm)symmetricAlgorithm;
 + (NSUInteger)keySizeOfSymmetricAlgorithm:(PGPSymmetricAlgorithm)symmetricAlgorithm;
 + (NSUInteger)hashSizeOfHashAlhorithm:(PGPHashAlgorithm)hashAlgorithm;
++ (NSUInteger)v6SaltSizeOfHashAlgorithm:(PGPHashAlgorithm)hashAlgorithm;
++ (PGPSymmetricAlgorithm)aesAlgorithmForKeyLength:(NSUInteger)keyLength;
 + (NSData *)randomData:(NSUInteger)length;
 
 @end

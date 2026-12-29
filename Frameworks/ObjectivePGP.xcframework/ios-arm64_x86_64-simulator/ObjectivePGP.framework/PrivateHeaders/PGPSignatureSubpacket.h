@@ -28,7 +28,7 @@ PGP_EMPTY_INIT_UNAVAILABLE;
 - (instancetype)initWithType:(PGPSignatureSubpacketType)type andValue:(nullable id<NSObject, NSCopying>)value NS_DESIGNATED_INITIALIZER;
 - (nullable instancetype)initWithHeader:(PGPSignatureSubpacketHeader *)header body:(NSData *)subPacketBodyData;
 
-+ (PGPSignatureSubpacketHeader *)subpacketHeaderFromData:(NSData *)headerData;
++ (nullable PGPSignatureSubpacketHeader *)subpacketHeaderFromData:(NSData *)headerData;
 
 - (void)parseSubpacketBody:(NSData *)packetBody;
 - (nullable NSData *)export:(NSError * __autoreleasing _Nullable *)error;

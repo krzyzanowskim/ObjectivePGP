@@ -21,6 +21,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) PGPS2K *s2k;
 @property (nonatomic, copy, nullable) NSData *encryptedSessionKey;
 
+- (nullable NSData *)decryptSessionKeyWithPassphrase:(NSString *)passphrase sessionKeyAlgorithm:(PGPSymmetricAlgorithm * _Nullable)outAlgorithm error:(NSError * __autoreleasing _Nullable *)error;
+
 @end
 
 NS_ASSUME_NONNULL_END

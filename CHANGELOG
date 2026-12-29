@@ -1,3 +1,13 @@
+Version 2.0.0
+- Add OpenPGP v6 support (RFC 9580): v6 keys and signatures, SEIPDv2 AEAD (OCB/GCM/EAX), PKESK v6, SKESK v6, S2K-253 Argon2id, and Ed25519/Ed448/X25519.
+- Add post-quantum OpenPGP support (RFC 9980): ML-KEM-768+X25519, ML-KEM-1024+X448, ML-DSA-65+Ed25519, ML-DSA-87+Ed448, and SLH-DSA-SHAKE-128s/128f/256s.
+- Add `PGPKeyGenerator` methods for generating v6 PQC keys and v4 keys with ML-KEM subkeys.
+- Add `PGPArmorOptions` for RFC 9580 v6 CRC24 omission and armor header minimization.
+- Update bundled OpenSSL to 3.5.10 (Apache 2.0 license).
+- Fix v4 RSA secret key export compatibility with GnuPG.
+- Consolidate key/subkey authorization in `PGPPartialKey` with GnuPG-aligned historical expired-key verification.
+- Fix packet header shift and EME-PKCS1-v1_5 undefined-behavior issues.
+
 Version 1.1.0
 - Add PGPVerification and decryption methods with separate decryption and verification keys.
 - Add creationDate to PGPPartialKey.

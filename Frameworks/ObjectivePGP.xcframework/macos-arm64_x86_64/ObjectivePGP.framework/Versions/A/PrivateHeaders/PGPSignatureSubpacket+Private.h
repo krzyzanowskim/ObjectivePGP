@@ -11,5 +11,9 @@
 @interface PGPSignatureSubpacket ()
 
 @property (nonatomic, readwrite, nullable, copy) id<NSObject, NSCopying> value;
+@property (nonatomic, readwrite, nullable, copy) NSData *parsedBodyData;
+
++ (BOOL)isKnownSubpacketType:(PGPSignatureSubpacketType)type;
++ (BOOL)isSupportedCriticalSubpacketType:(PGPSignatureSubpacketType)type;
 
 @end

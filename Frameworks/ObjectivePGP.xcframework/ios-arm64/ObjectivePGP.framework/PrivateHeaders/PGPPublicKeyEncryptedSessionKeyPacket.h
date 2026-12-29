@@ -17,9 +17,13 @@ NS_ASSUME_NONNULL_BEGIN
 @interface PGPPublicKeyEncryptedSessionKeyPacket : PGPPacket <PGPEncryptedSessionKeyPacketProtocol, NSCopying, PGPExportable>
 @property (nonatomic) UInt8 version;
 @property (nonatomic) PGPPublicKeyAlgorithm publicKeyAlgorithm;
-@property (nonatomic, copy) PGPKeyID *keyID;
+@property (nonatomic, copy, nullable) PGPKeyID *keyID;
+@property (nonatomic, copy, readonly, nullable) NSData *recipientFingerprintData;
+@property (nonatomic, assign, readonly) UInt8 recipientKeyVersion;
 
 - (BOOL)encrypt:(PGPPublicKeyPacket *)publicKeyPacket sessionKeyData:(NSData *)sessionKeyData sessionKeyAlgorithm:(PGPSymmetricAlgorithm)sessionKeyAlgorithm error:(NSError * __autoreleasing _Nullable *)error;
+
+- (BOOL)encrypt:(PGPPublicKeyPacket *)publicKeyPacket version:(UInt8)pkESKVersion sessionKeyData:(NSData *)sessionKeyData sessionKeyAlgorithm:(PGPSymmetricAlgorithm)sessionKeyAlgorithm error:(NSError * __autoreleasing _Nullable *)error;
 
 - (nullable NSData *)decryptSessionKeyData:(PGPSecretKeyPacket *)secretKeyPacket sessionKeyAlgorithm:(PGPSymmetricAlgorithm *)sessionKeyAlgorithm error:(NSError * __autoreleasing _Nullable *)error;
 

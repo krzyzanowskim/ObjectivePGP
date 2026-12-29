@@ -36,13 +36,13 @@ Not sure what to choose? check [FAQ](https://github.com/krzyzanowskim/ObjectiveP
 
 ## Installation
 
-Current release (`1.1.0`) requires iOS 15.0+ and macOS 12.0+.
+Current release (`2.0.0`) requires iOS 15.0+ and macOS 12.0+.
 
 ### Swift Package Manager
 
 ```
 dependencies: [
-    .package(url: "https://github.com/krzyzanowskim/ObjectivePGP.git", .upToNextMajor(from: "1.1.0"))
+    .package(url: "https://github.com/krzyzanowskim/ObjectivePGP.git", .upToNextMajor(from: "2.0.0"))
 ]
 ```
 
@@ -52,10 +52,10 @@ dependencies: [
 pod 'ObjectivePGP'
 ````
 
-If `1.1.0` is not yet available in CocoaPods trunk, point directly at the release tag:
+If `2.0.0` is not yet available in CocoaPods trunk, point directly at the release tag:
 
 ```
-pod 'ObjectivePGP', :git => 'https://github.com/krzyzanowskim/ObjectivePGP.git', :tag => '1.1.0'
+pod 'ObjectivePGP', :git => 'https://github.com/krzyzanowskim/ObjectivePGP.git', :tag => '2.0.0'
 ```
 
 ### Frameworks

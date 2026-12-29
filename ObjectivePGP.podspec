@@ -1,8 +1,8 @@
 Pod::Spec.new do |s|
   s.name         = "ObjectivePGP"
-  s.version      = "1.1.0"
+  s.version      = "2.0.0"
   s.summary      = "OpenPGP for iOS and macOS"
-  s.description  = "Native OpenPGP (RFC 4880) implementation for iOS and macOS."
+  s.description  = "Native OpenPGP (RFC 4880, RFC 9580, RFC 9980) implementation for iOS and macOS."
   s.homepage     = "http://objectivepgp.com"
   s.license	     = { :type => 'BSD for non-commercial use', :file => 'LICENSE.txt' }
   s.source       = { :git => "https://github.com/krzyzanowskim/ObjectivePGP.git", :tag => "#{s.version}" }

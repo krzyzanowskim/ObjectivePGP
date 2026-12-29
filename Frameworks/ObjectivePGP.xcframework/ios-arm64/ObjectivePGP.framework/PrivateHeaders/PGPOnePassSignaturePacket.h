@@ -15,11 +15,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface PGPOnePassSignaturePacket : PGPPacket <PGPExportable, NSCopying>
 
-@property (nonatomic) UInt8 version; //  The current version is 3.
+@property (nonatomic) UInt8 version; // Supported versions: 3 and 6.
 @property (nonatomic) PGPSignatureType signatureType;
 @property (nonatomic) PGPHashAlgorithm hashAlgorithm;
 @property (nonatomic) PGPPublicKeyAlgorithm publicKeyAlgorithm;
-@property (nonatomic, copy) PGPKeyID *keyID; // 8
+@property (nonatomic, copy, nullable) PGPKeyID *keyID;
+@property (nonatomic, copy, nullable) NSData *salt;
+@property (nonatomic, copy, nullable) NSData *keyFingerprint;
 @property (nonatomic) BOOL isNested;
 
 @end

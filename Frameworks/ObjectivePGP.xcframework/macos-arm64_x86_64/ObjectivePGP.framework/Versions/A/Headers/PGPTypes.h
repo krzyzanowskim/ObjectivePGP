@@ -78,6 +78,7 @@ typedef NS_CLOSED_ENUM(UInt8, PGPPacketTag) {
     PGPUserAttributePacketTag = 17,
     PGPSymmetricallyEncryptedIntegrityProtectedDataPacketTag = 18,
     PGPModificationDetectionCodePacketTag = 19,
+    PGPPaddingPacketTag = 21,
     PGPExperimentalPacketTag1 = 60,
     PGPExperimentalPacketTag2 = 61,
     PGPExperimentalPacketTag3 = 62,
@@ -101,6 +102,17 @@ typedef NS_CLOSED_ENUM(UInt8, PGPPublicKeyAlgorithm) {
     PGPPublicKeyAlgorithmElgamalEncryptorSign = 20, // Deprecated ?
     PGPPublicKeyAlgorithmDiffieHellman = 21, // TODO: Deprecated?
     PGPPublicKeyAlgorithmEdDSA = 22, // sign-only
+    PGPPublicKeyAlgorithmX25519 = 25,
+    PGPPublicKeyAlgorithmX448 = 26,
+    PGPPublicKeyAlgorithmEd25519 = 27,
+    PGPPublicKeyAlgorithmEd448 = 28,
+    PGPPublicKeyAlgorithmMLDSA65_Ed25519 = 30,
+    PGPPublicKeyAlgorithmMLDSA87_Ed448 = 31,
+    PGPPublicKeyAlgorithmSLHDSA128s = 32,
+    PGPPublicKeyAlgorithmSLHDSA128f = 33,
+    PGPPublicKeyAlgorithmSLHDSA256s = 34,
+    PGPPublicKeyAlgorithmMLKEM768_X25519 = 35,
+    PGPPublicKeyAlgorithmMLKEM1024_X448 = 36,
     PGPPublicKeyAlgorithmPrivate1 = 100,
     PGPPublicKeyAlgorithmPrivate2 = 101,
     PGPPublicKeyAlgorithmPrivate3 = 102,
@@ -200,7 +212,8 @@ typedef NS_CLOSED_ENUM(UInt8, PGPSignatureSubpacketType) {
     PGPSignatureSubpacketTypeIssuerFingerprint = 33, // TODO: https://datatracker.ietf.org/doc/html/draft-ietf-openpgp-rfc4880bis-10#section-5.2.3.28
     PGPSignatureSubpacketTypeIntendedRecipientFingerprint = 35, //TODO: https://datatracker.ietf.org/doc/html/draft-ietf-openpgp-rfc4880bis-10#section-5.2.3.29
     PGPSignatureSubpacketTypeAttestedCertifications = 37, // TODO: https://datatracker.ietf.org/doc/html/draft-ietf-openpgp-rfc4880bis-10#section-5.2.3.30
-    PGPSignatureSubpacketTypeKeyBlock = 38 // TODO: https://datatracker.ietf.org/doc/html/draft-ietf-openpgp-rfc4880bis-10#section-5.2.3.31
+    PGPSignatureSubpacketTypeKeyBlock = 38,
+    PGPSignatureSubpacketTypePreferredAEADCiphersuites = 39
 };
 
 // 5.2.3.21.  Key Flags
@@ -232,6 +245,7 @@ typedef NS_CLOSED_ENUM(UInt8, PGPS2KSpecifier) {
     PGPS2KSpecifierSimple = 0,
     PGPS2KSpecifierSalted = 1,
     PGPS2KSpecifierIteratedAndSalted = 3,
+    PGPS2KSpecifierArgon2 = 4,
     // GNU extensions to the S2K algorithm.
     // see: https://git.gnupg.org/cgi-bin/gitweb.cgi?p=gnupg.git;a=blob;f=doc/DETAILS;h=8ead6a8f5250656f72aea99042f392cb6749b8ff;hb=refs/heads/master#l1309
     // The "gnu-dummy S2K" is the marker which will tell that this file does *not* actually contain the secret key.
@@ -242,6 +256,7 @@ typedef NS_CLOSED_ENUM(UInt8, PGPS2KSpecifier) {
 
 typedef NS_CLOSED_ENUM(UInt8, PGPS2KUsage) {
     PGPS2KUsageNonEncrypted = 0, // no passphrase
+    PGPS2KUsageAEAD = 253,
     PGPS2KUsageEncryptedAndHashed = 254,
     PGPS2KUsageEncrypted = 255
 };
