@@ -228,12 +228,25 @@ NS_ASSUME_NONNULL_BEGIN
     const BIGNUM *rsa_q = nil;
     RSA_get0_factors(rsa, &rsa_p, &rsa_q);
 
+    // OpenPGP / libgcrypt convention requires p < q with u = p^-1 mod q (RFC 4880 / RFC 9580 §5.5.3).
+    // OpenSSL typically generates rsa_p > rsa_q; normalize so exported RSA secret keys import cleanly in GnuPG.
+    if (rsa_p && rsa_q && BN_cmp(rsa_p, rsa_q) > 0) {
+        const BIGNUM *swap = rsa_p;
+        rsa_p = rsa_q;
+        rsa_q = swap;
+    }
+
+    BIGNUM *uBN = BN_mod_inverse(NULL, rsa_p, rsa_q, ctx);
+    if (!uBN) {
+        return nil;
+    }
+
     let bigN = [[PGPBigNum alloc] initWithBIGNUM:BN_dup(rsa_n)];
     let bigE = [[PGPBigNum alloc] initWithBIGNUM:BN_dup(rsa_e)];
     let bigD = [[PGPBigNum alloc] initWithBIGNUM:BN_dup(rsa_d)];
     let bigP = [[PGPBigNum alloc] initWithBIGNUM:BN_dup(rsa_p)];
     let bigQ = [[PGPBigNum alloc] initWithBIGNUM:BN_dup(rsa_q)];
-    let bigU = [[PGPBigNum alloc] initWithBIGNUM:BN_mod_inverse(NULL, rsa_p, rsa_q, ctx)];
+    let bigU = [[PGPBigNum alloc] initWithBIGNUM:uBN];
 
     let mpiN = [[PGPMPI alloc] initWithBigNum:bigN identifier:PGPMPIdentifierN];
     let mpiE = [[PGPMPI alloc] initWithBigNum:bigE identifier:PGPMPIdentifierE];
